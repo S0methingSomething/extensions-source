@@ -1,0 +1,181 @@
+# Quality gate for lib/selexpr on detekt 2 (type-resolution tasks detektDebug/detektDebugUnitTest).
+# Bug detection + complexity + exception hygiene + bans. Formatting stays owned by Spotless/ktlint.
+# buildUponDefaultConfig is false in the build script: detekt 2 alpha honors active flags
+# from this file only reliably when the default config is not force-merged, so the rule
+# surface is explicit here.
+config:
+  validation: true
+  warningsAsErrors: false
+  checkExhaustiveness: false
+  excludes: []
+
+potential-bugs:
+  active: true
+  ImplicitDefaultLocale:
+    active: true
+  # Opt-ins (inactive in detekt's defaults): real defect detectors.
+  PropertyUsedBeforeDeclaration:
+    active: true
+  ElseCaseInsteadOfExhaustiveWhen:
+    active: true
+  NullableToStringCall:
+    active: true
+  CastNullableToNonNullableType:
+    active: true
+  # Needs named arguments everywhere (151 findings on internal factory calls); too
+  # opinionated for a compact interpreter.
+  UnnamedParameterUse:
+    active: false
+
+complexity:
+  active: true
+  # The interpreter (lexer, parser, evaluator) is intentionally dense:
+  # single dispatch functions over ~20 node kinds / token types. Thresholds
+  # are sized to today's code so meaningful regressions still fail.
+  CognitiveComplexMethod:
+    active: true
+    allowedComplexity: 75
+  CyclomaticComplexMethod:
+    active: true
+    allowedComplexity: 64
+  LongMethod:
+    active: true
+    allowedLines: 99
+  LongParameterList:
+    active: true
+    allowedFunctionParameters: 8
+    allowedConstructorParameters: 8
+  NestedBlockDepth:
+    active: true
+    allowedDepth: 6
+  TooManyFunctions:
+    active: true
+    excludes: ['**/test/**']
+    allowedFunctionsPerFile: 25
+    allowedFunctionsPerClass: 25
+    allowedFunctionsPerObject: 25
+  ComplexCondition:
+    active: true
+    allowedConditions: 4
+  LargeClass:
+    active: true
+    excludes: ['**/test/**']
+  # Opt-ins: duplicated literals and nested scope functions hide intent. Test rule
+  # snippets are intentionally self-contained, so duplicated literals there are noise.
+  StringLiteralDuplication:
+    active: true
+    excludes: ['**/test/**']
+  NestedScopeFunctions:
+    active: true
+  # Named arguments on every internal factory call (factory.binary("and", a, b)) would
+  # bloat the compact interpreter; the compiler catches arity/type mistakes anyway.
+  NamedArguments:
+    active: false
+  LabeledExpression:
+    active: true
+
+exceptions:
+  active: true
+  TooGenericExceptionCaught:
+    active: true
+    # Do not exclude test sources: tests must be as honest as production code.
+    excludes: []
+    allowedExceptionNameRegex: '_|(ignore|expected).*'
+  TooGenericExceptionThrown:
+    active: true
+  SwallowedException:
+    active: true
+    allowedExceptionNameRegex: '_|(ignore|expected).*'
+
+comments:
+  active: false
+
+naming:
+  active: false
+
+performance:
+  active: false
+
+coroutines:
+  active: false
+
+empty-blocks:
+  active: false
+
+style:
+  active: true
+  ForbiddenComment:
+    active: true
+  # explicit API mode REQUIRES explicit `public` on every public declaration, so this
+  # rule's advice contradicts the compiler's enforcement.
+  RedundantVisibilityModifier:
+    active: false
+  # Line length is Spotless/ktlint's job (the repo sets an unlimited line length there).
+  MaxLineLength:
+    active: false
+  # Rule-engine coefficients (weights, days-per-millisecond, ratio bounds) are domain
+  # constants; forcing named constants on every literal would be slop of its own.
+  MagicNumber:
+    active: false
+  # AST nodes are hash-consed by explicit structural keys; auto-generated equals from
+  # data classes would silently change interning semantics.
+  UseDataClass:
+    active: false
+  # `it` in multiline lambdas / braced when branches / hand-curated declaration order
+  # are idiomatic here; ktlint (Spotless) does not enforce the opposite.
+  MultilineLambdaItParameter:
+    active: false
+  BracesOnWhenStatements:
+    active: false
+  ClassOrdering:
+    active: false
+  # Embedded rule-DSL raw strings are indented for readability inside the test
+  # companion; forcing flush-left strings would hurt the very code being tested.
+  MultilineRawStringIndentation:
+    active: false
+  # Parser functions throw one distinct user-facing error per validation failure.
+  ThrowsCount:
+    active: true
+    max: 8
+    excludeGuardClauses: true
+  ReturnCount:
+    active: true
+    max: 3
+    excludeGuardClauses: true
+  # Lexer loops legitimately use break and continue in one pass.
+  LoopWithTooManyJumpStatements:
+    active: true
+    maxJumpCount: 2
+  # Opt-ins: style defects worth catching.
+  UnusedImport:
+    active: true
+  UnnecessaryFullyQualifiedName:
+    active: true
+  UnnecessaryParentheses:
+    active: true
+  UnderscoresInNumericLiterals:
+    active: true
+  StringShouldBeRawString:
+    active: true
+  UnnecessaryAny:
+    active: true
+  ForbiddenImport:
+    active: true
+    forbiddenImports:
+      - 'kotlinx.coroutines.runBlocking'
+      - 'kotlinx.coroutines.GlobalScope'
+  ForbiddenMethodCall:
+    active: true
+    methods:
+      - reason: 'Blocks the calling thread until the coroutine completes; coroutines must be driven by runTest in tests.'
+        value: 'kotlinx.coroutines.runBlocking'
+      - reason: 'Global scope coroutines outlive their caller and leak work; use a bounded scope.'
+        value: 'kotlinx.coroutines.GlobalScope'
+      - reason: 'Stops the thread arbitrarily; flakes under load. Use coroutines delays in tests.'
+        value: 'java.lang.Thread.sleep(kotlin.Long)'
+      - reason: 'Stops the thread arbitrarily; flakes under load. Use coroutines delays in tests.'
+        value: 'java.lang.Thread.sleep(kotlin.Long, kotlin.Int)'
+      - reason: 'String.format without a Locale uses the platform default; format with an explicit Locale instead.'
+        value: 'java.lang.String.format'
+      - reason: 'runCatching hides the failure shape; catch the specific exception you can actually handle.'
+        value: 'kotlin.runCatching'

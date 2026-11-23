@@ -31,7 +31,10 @@ rootProject.name = "Keiyoushi"
 /**
  * Add or remove modules to load as needed for local development here.
  */
-loadAllIndividualExtensions()
+// Personal fork: only the extensions we maintain are loaded; flip this on to load everything.
+// loadAllIndividualExtensions()
+loadIndividualExtension("en", "toonkotsu")
+loadIndividualExtension("all", "mangadotnet")
 // loadIndividualExtension("all", "mangadex")
 
 /**

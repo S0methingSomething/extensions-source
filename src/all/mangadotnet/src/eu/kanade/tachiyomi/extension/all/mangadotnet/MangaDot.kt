@@ -1,13 +1,14 @@
 package eu.kanade.tachiyomi.extension.all.mangadotnet
 
 import android.content.SharedPreferences
-import android.util.Log
+import android.text.InputType
+import android.webkit.CookieManager
+import android.widget.Toast
 import androidx.preference.EditTextPreference
 import androidx.preference.ListPreference
 import androidx.preference.MultiSelectListPreference
 import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
-import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.POST
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.Filter
@@ -18,13 +19,19 @@ import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
+import keiyoushi.lib.selexpr.CompiledRulesCache
+import keiyoushi.lib.selexpr.Rules
+import keiyoushi.lib.selexpr.SelExpr
+import keiyoushi.lib.selexpr.SelExprException
 import keiyoushi.network.Fetch
 import keiyoushi.network.fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
 import keiyoushi.utils.firstInstance
 import keiyoushi.utils.firstInstanceOrNull
+import keiyoushi.utils.get
 import keiyoushi.utils.getPreferences
+import keiyoushi.utils.int
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonElement
 import keiyoushi.utils.toJsonString
@@ -32,14 +39,12 @@ import keiyoushi.utils.tryParse
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.int
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.CacheControl
 import okhttp3.Call
 import okhttp3.Callback
@@ -81,10 +86,10 @@ abstract class MangaDot :
             }
         }
 
-        if (all[BROWSE_TYPE_PREF] is String) {
-            val value = all[BROWSE_TYPE_PREF] as String
-            if (value.isNotEmpty()) {
-                edit().putStringSet(BROWSE_TYPE_PREF, setOf("JP", "KR", "CN", "ONESHOT") - value).apply()
+        val browseType = all[BROWSE_TYPE_PREF]
+        if (browseType is String) {
+            if (browseType.isNotEmpty()) {
+                edit().putStringSet(BROWSE_TYPE_PREF, setOf("JP", "KR", "CN", "ONESHOT") - browseType).apply()
             } else {
                 edit().remove(BROWSE_TYPE_PREF).apply()
             }
@@ -109,12 +114,9 @@ abstract class MangaDot :
         }
     }
 
-    private val officialPriorityPatterns = listOf(
-        "manga plus", "mangaplus", "viz media", "viz manga", "webtoon",
-        "tapas", "mangadex", "k manga", "kmanga", "mangaup", "manga up",
-        "seven seas entertainment", "emaqi", "inkr", "kodansha usa", "lezhin",
-        "kodansha comics", "kadokawa", "mangaplaza", "comikey", "official",
-    ).map { Regex("\\b${Regex.escape(it)}\\b") }
+    private val chapterRulesCache = CompiledRulesCache(RULE_VARIABLES)
+
+    private val allOrigins = setOf("JP", "KR", "CN", "EN", "ONESHOT")
 
     private val demographicNames = setOf("Josei", "Seinen", "Shoujo", "Shounen")
 
@@ -320,7 +322,7 @@ abstract class MangaDot :
                 if (url.pathSegments.size < 2) return null
                 val chapterUrl = ChapterUrl(
                     id = url.pathSegments[1],
-                    source = if (url.pathSegments[0] == "volume") "user" else (url.queryParameter("source") ?: "user"),
+                    source = if (url.pathSegments[0] == "volume") "user" else url.queryParameter("source") ?: "user",
                     isVolume = url.pathSegments[0] == "volume",
                 )
                 val segment = if (chapterUrl.source == "user") "uploads" else "chapters"
@@ -338,7 +340,7 @@ abstract class MangaDot :
     override val supportsFilterFetching get() = true
 
     @Serializable
-    private data class FilterDataDto(
+    private class FilterDataDto(
         val genres: List<String>? = null,
         val tags: List<String>? = null,
     )
@@ -450,25 +452,37 @@ abstract class MangaDot :
         }
     }
 
-    private suspend fun fetchForYouItems(): List<BrowseManga> = runCatching {
+    private suspend fun fetchForYouItems(): List<BrowseManga> {
         if (!isLoggedIn()) return emptyList()
         val forYouUrl = "$baseUrl/api/manga/for-you?limit=100".toHttpUrl().newBuilder().apply {
             addAdultParam()
         }.build()
         val cache = CacheControl.Builder().maxAge(6.hours).build()
-        client.get(forYouUrl, Fetch.XHR, cacheControl = cache).use { response ->
-            response.parseAs<MangaItemsResponse>().items
+        return try {
+            client.get(forYouUrl, Fetch.XHR, cacheControl = cache).use { response ->
+                response.parseAs<MangaItemsResponse>().items
+            }
+        } catch (_: IOException) {
+            emptyList()
+        } catch (_: SerializationException) {
+            emptyList()
         }
-    }.getOrElse { emptyList() }
+    }
 
-    private suspend fun fetchFollowingReads(): List<BrowseManga> = runCatching {
+    private suspend fun fetchFollowingReads(): List<BrowseManga> {
         if (!isLoggedIn()) return emptyList()
         val url = "$baseUrl/api/discovery/following-reads?limit=30"
         val cache = CacheControl.Builder().maxAge(6.hours).build()
-        client.get(url, Fetch.XHR, cacheControl = cache).use { response ->
-            response.parseAs<MangaItemsResponse>().items
+        return try {
+            client.get(url, Fetch.XHR, cacheControl = cache).use { response ->
+                response.parseAs<MangaItemsResponse>().items
+            }
+        } catch (_: IOException) {
+            emptyList()
+        } catch (_: SerializationException) {
+            emptyList()
         }
-    }.getOrElse { emptyList() }
+    }
 
     // ============================== Details ==============================
     override fun getMangaUrl(manga: SManga): String = "$baseUrl/manga/${manga.url}"
@@ -563,55 +577,14 @@ abstract class MangaDot :
             chaptersResult + volumesResult
         }
 
-        val finalChapters = if (deduplicate && allChapters.isNotEmpty()) {
-            val prefPatterns = preferences.getString(PREFERRED_SCANLATORS, "")
-                ?.split(",")
-                ?.map { it.trim().lowercase() }
-                ?.filter { it.isNotBlank() }
-                ?.map { Regex("\\b${Regex.escape(it)}\\b") }
-                ?: emptyList()
-
-            val prefPatternsLower = prefPatterns.map { it.pattern.lowercase() }.toSet()
-            val fullPriorityPatterns = prefPatterns + officialPriorityPatterns.filter { pattern ->
-                pattern.pattern.lowercase() !in prefPatternsLower
-            }
-
-            val dedupedChapters = mutableListOf<SChapter>()
-            val grouped = allChapters.groupBy { it.chapter_number }
-
-            for ((chapterNum, chapterGroup) in grouped) {
-                if (chapterNum <= 0f || chapterGroup.size == 1) {
-                    dedupedChapters.addAll(chapterGroup)
-                    continue
-                }
-
-                var selectedChapter: SChapter? = null
-
-                for (pattern in fullPriorityPatterns) {
-                    val match = chapterGroup.find { ch ->
-                        ch.scanlator?.lowercase()?.let { s -> pattern.containsMatchIn(s) } == true
-                    }
-                    if (match != null) {
-                        selectedChapter = match
-                        break
-                    }
-                }
-
-                if (selectedChapter == null) {
-                    selectedChapter = chapterGroup.first()
-                }
-
-                dedupedChapters.add(selectedChapter)
-            }
-            dedupedChapters
-        } else {
-            allChapters
-        }
-
-        val hasScanlator = finalChapters.any { it.scanlator != null }
-        if (hasScanlator) {
-            finalChapters.forEach { it.scanlator = it.scanlator ?: "\u200B" }
-        }
+        val finalChapters = selectFinalChapters(
+            chapters = allChapters,
+            deduplicate = deduplicate,
+            rules = chapterRules(),
+            title = manga.title,
+            preferredScanlators = commaList(PREFERRED_SCANLATORS, ""),
+            labelTemplate = preferences.getString(CHAPTER_TITLE_LABELS, CHAPTER_TITLE_LABELS_DEFAULT).orEmpty(),
+        )
 
         finalChapters
     }
@@ -636,11 +609,20 @@ abstract class MangaDot :
                         scanlator = chapter.groups.map { it.name }.takeIf { it.isNotEmpty() }?.joinToString(" • ")
                             ?: (chapter.group ?: chapter.scanlator)?.takeIf { it.isNotBlank() }
                         date_upload = Instant.tryParse(chapter.date?.replace(" ", "T"))
+                        chapter.pageCount?.let { pageCount ->
+                            memo = JsonObject(memo + (CHAPTER_PAGE_COUNT_MEMO to JsonPrimitive(pageCount)))
+                        }
                     }
                 }
                 .asReversed()
         }
     }
+
+    private fun chapterRules(): Rules? = preferences.getString(CHAPTER_RULES, null)
+        ?.takeIf { it.isNotBlank() }
+        ?.let { chapterRulesCache.getOrCompile(it) }
+
+    private fun commaList(key: String, default: String) = preferences.getString(key, default).orEmpty().split(',').map(String::trim).filter(String::isNotEmpty)
 
     // =============================== Pages ===============================
     override fun getChapterUrl(chapter: SChapter): String {
@@ -687,23 +669,17 @@ abstract class MangaDot :
         val request = POST(url, headers, FormBody.Builder().build()).newBuilder().fetch(Fetch.XHR).build()
         client.newCall(request).enqueue(object : Callback {
             override fun onResponse(call: Call, response: Response) {
-                response.use {
-                    if (!response.isSuccessful) {
-                        Log.e(name, "Failed to count views: ${response.code}")
-                    }
-                }
+                response.use { }
             }
 
-            override fun onFailure(call: Call, e: IOException) {
-                Log.e(name, "Failed to count views", e)
-            }
+            override fun onFailure(call: Call, e: IOException) = Unit
         })
     }
 
-    override fun getImageRequest(page: Page): Request {
-        val referer = page.url.substringBeforeLast("#")
-        return GET(page.imageUrl!!, headers.newBuilder().set("Referer", referer).build())
-    }
+    override fun getImageRequest(page: Page): Request = super.getImageRequest(page).newBuilder()
+        .url(page.imageUrl!!)
+        .fetch(Fetch.IMAGE.from(page.url.substringBeforeLast("#")))
+        .build()
 
     // ============================ Preferences ============================
     private fun adultModePref(): String = preferences.getString(NSFW_MODE, "none")!!
@@ -727,8 +703,6 @@ abstract class MangaDot :
         }
     }
 
-    private val allOrigins = setOf("JP", "KR", "CN", "EN", "ONESHOT")
-
     private fun excludedTypesPref(): Set<String> = preferences.getStringSet(BROWSE_TYPE_PREF, emptySet())!!
 
     private fun includedTypes(): Set<String> {
@@ -742,51 +716,45 @@ abstract class MangaDot :
     private fun showTagsPref() = preferences.getBoolean(SHOW_TAGS_PREF, true)
 
     // ============================= Bookmarks =============================
-    private fun parseBookmarksResponse(response: Response): MangasPage = try {
+    private fun parseBookmarksResponse(response: Response): MangasPage {
         val decoded = response.decodeRsc()
-            ?: throw Exception("Login through WebView to view bookmarks")
-        val routeContent = decoded.jsonObject["pages/BookmarksPage"]
-            ?: throw Exception("Login through WebView to view bookmarks")
+            ?: throw Exception(BOOKMARKS_LOGIN_REQUIRED)
+        val routeContent = decoded.get("pages/BookmarksPage")
+            ?: throw Exception(BOOKMARKS_LOGIN_REQUIRED)
 
         val container = findRscObjectContaining(routeContent, "entries")
         val hideAdultCovers = adultModePref() == "none"
 
-        val data = container?.parseAs<BookmarksData>() ?: BookmarksData()
+        val data = try {
+            container?.parseAs<BookmarksData>() ?: BookmarksData()
+        } catch (_: SerializationException) {
+            throw Exception(BOOKMARKS_LOGIN_REQUIRED)
+        }
         val entries = data.entries
 
         if (entries.isEmpty() && !isLoggedIn()) {
-            throw Exception("Login through WebView to view bookmarks")
+            throw Exception(BOOKMARKS_LOGIN_REQUIRED)
         }
 
-        MangasPage(
+        return MangasPage(
             entries.map { it.toSManga(baseUrl, hideAdultCovers) },
             data.hasNextPage(),
         )
-    } catch (e: Exception) {
-        if (e.message == "Login through WebView to view bookmarks") throw e
-        throw Exception("Login through WebView to view bookmarks")
     }
 
-    private fun findRscObjectContaining(element: JsonElement, fieldName: String): JsonObject? {
-        when (element) {
-            is JsonObject -> {
-                if (fieldName in element) return element
-                for (value in element.values) {
-                    findRscObjectContaining(value, fieldName)?.let { return it }
-                }
+    private fun findRscObjectContaining(element: JsonElement, fieldName: String): JsonObject? = when (element) {
+        is JsonObject ->
+            if (fieldName in element) {
+                element
+            } else {
+                element.values.firstNotNullOfOrNull { findRscObjectContaining(it, fieldName) }
             }
-            is JsonArray -> {
-                for (item in element) {
-                    findRscObjectContaining(item, fieldName)?.let { return it }
-                }
-            }
-            else -> {}
-        }
-        return null
+        is JsonArray -> element.firstNotNullOfOrNull { findRscObjectContaining(it, fieldName) }
+        else -> null
     }
 
     private fun isLoggedIn(): Boolean {
-        val cookies = android.webkit.CookieManager.getInstance().getCookie(baseUrl) ?: return false
+        val cookies = CookieManager.getInstance().getCookie(baseUrl) ?: return false
         return cookies.contains("ory_kratos_session=")
     }
 
@@ -794,6 +762,89 @@ abstract class MangaDot :
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
         val mode = adultModePref()
 
+        // Chapter policy
+        val chapterModePref = ListPreference(screen.context).apply {
+            key = CHAPTER_MODE
+            title = "Chapter List Mode"
+            entries = arrayOf("Chapters Only", "Volumes Only", "Chapters + Volumes")
+            entryValues = arrayOf("chapters", "volumes", "both")
+            setDefaultValue("chapters")
+            summary = "%s\nNote: Most titles don't have volumes. 'Volumes only' falls back to chapters if none are found."
+        }
+        screen.addPreference(chapterModePref)
+
+        val dedupeSwitch = SwitchPreferenceCompat(screen.context).apply {
+            key = DEDUPLICATE_CHAPTERS
+            title = "Deduplicate Chapters"
+            summary = "Keep only one version of each chapter, preferring selected scanlators."
+            setDefaultValue(false)
+        }
+        screen.addPreference(dedupeSwitch)
+
+        val priorityPref = EditTextPreference(screen.context).apply {
+            key = PREFERRED_SCANLATORS
+            title = "Scanlator Priority"
+            summary = "Scanlator names, comma-separated, in order of preference. First match wins; ties in the scoring rules fall back to this order"
+            dialogTitle = "Scanlator Priority"
+            dialogMessage = "Scanlator names, comma-separated, in order of preference. First match wins. " +
+                "Supports unofficial only if the scanlator name matches the website.\n\n" +
+                "Defaults to official sources: Manga Plus, VIZ Media, WebToon, Tapas, MangaDex, K Manga, Lezhin, " +
+                "Manga UP, Seven Seas Entertainment, Emaqi, INKR, Kodansha, Kadokawa, MangaPlaza, Comikey"
+            setDefaultValue("VIZ Media, MANGA Plus, MangaPlus, Official, WebToon, Tapas, Lezhin, MangaDex, K Manga, Manga UP, Seven Seas Entertainment, Emaqi, INKR, Kodansha USA, Kodansha Comics, Kadokawa, MangaPlaza, Comikey")
+            setEnabled(preferences.getBoolean(DEDUPLICATE_CHAPTERS, false))
+        }
+        screen.addPreference(priorityPref)
+
+        val rulesPref = EditTextPreference(screen.context).apply {
+            key = CHAPTER_RULES
+            title = "Chapter scoring rules"
+            summary = "The deduplication policy, one rule per line: `score:`, `hide:`, `candidate:`, `label '<Text>':`, " +
+                "`tier(<points>):`, `veto(<points>):`, `<points>:` or `let <name> =` followed by an expression. " +
+                "Duplicates of a chapter are ranked by the summed scores; the highest-scoring copy wins, " +
+                "and ties fall back to scanlator priority"
+            dialogTitle = "Chapter scoring rules"
+            dialogMessage = "Available values:\n" +
+                "Chapters: scanlator, source, number, ageDays, title, preferredScanlators\n" +
+                "Bucket facts: isDecimal, parts, fullExists, fullSameGroup, fullExistsAnyVolume, fullPages, decimalPagesSum, isCleanBody"
+            setDefaultValue("")
+            setEnabled(preferences.getBoolean(DEDUPLICATE_CHAPTERS, false))
+            setOnBindEditTextListener { editText ->
+                editText.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                editText.setLines(8)
+            }
+            setOnPreferenceChangeListener { _, newValue ->
+                val source = newValue as? String ?: ""
+                try {
+                    if (source.isNotBlank()) SelExpr.compile(source, RULE_VARIABLES)
+                    true
+                } catch (e: SelExprException) {
+                    Toast.makeText(screen.context, e.message, Toast.LENGTH_LONG).show()
+                    false
+                }
+            }
+        }
+        screen.addPreference(rulesPref)
+
+        val labelsPref = EditTextPreference(screen.context).apply {
+            key = CHAPTER_TITLE_LABELS
+            title = "Chapter title labels"
+            summary = "Adds text to chapter titles from matching `label '<Text>': <expression>` lines in the scoring rules. " +
+                "The template may use {labels} for the matched label texts (space-separated), e.g. '[{labels}]'. " +
+                "Leave the template empty to keep titles untouched"
+            dialogTitle = "Chapter title labels"
+            setDefaultValue(CHAPTER_TITLE_LABELS_DEFAULT)
+            setEnabled(preferences.getBoolean(DEDUPLICATE_CHAPTERS, false))
+        }
+        screen.addPreference(labelsPref)
+
+        dedupeSwitch.setOnPreferenceChangeListener { _, newValue ->
+            priorityPref.setEnabled(newValue as Boolean)
+            rulesPref.setEnabled(newValue)
+            labelsPref.setEnabled(newValue)
+            true
+        }
+
+        // Browsing
         val nsfwPref = ListPreference(screen.context).apply {
             key = NSFW_MODE
             title = "NSFW (18+) Content"
@@ -833,46 +884,6 @@ abstract class MangaDot :
             summary = "Applies to Popular & Latest."
         }
         screen.addPreference(browseStatusPref)
-
-        val showTagsPref = SwitchPreferenceCompat(screen.context).apply {
-            key = SHOW_TAGS_PREF
-            title = "Show Tags In Details"
-            summary = "Show tags after genres in manga details."
-            setDefaultValue(true)
-        }
-        screen.addPreference(showTagsPref)
-
-        val chapterModePref = ListPreference(screen.context).apply {
-            key = CHAPTER_MODE
-            title = "Chapter List Mode"
-            entries = arrayOf("Chapters Only", "Volumes Only", "Chapters + Volumes")
-            entryValues = arrayOf("chapters", "volumes", "both")
-            setDefaultValue("chapters")
-            summary = "%s\nNote: Most titles don't have volumes. 'Volumes only' falls back to chapters if none are found."
-        }
-        screen.addPreference(chapterModePref)
-
-        val dedupeSwitch = SwitchPreferenceCompat(screen.context).apply {
-            key = DEDUPLICATE_CHAPTERS
-            title = "Deduplicate Chapters"
-            summary = "Keep only one version of each chapter, preferring selected scanlators."
-            setDefaultValue(false)
-        }
-        screen.addPreference(dedupeSwitch)
-
-        val priorityPref = EditTextPreference(screen.context).apply {
-            key = PREFERRED_SCANLATORS
-            title = "Scanlator Priority"
-            summary = "Comma-separated, in order of preference. First match wins. Supports unofficial only if scanlator name matches website.\nDefaults to official sources: Manga Plus, VIZ Media, WebToon, Tapas, MangaDex, K Manga, Lezhin, Manga UP, Seven Seas Entertainment, Emaqi, INKR, Kodansha, Kadokawa, MangaPlaza, Comikey"
-            setDefaultValue("VIZ Media, MANGA Plus, MangaPlus, Official, WebToon, Tapas, Lezhin, MangaDex, K Manga, Manga UP, Seven Seas Entertainment, Emaqi, INKR, Kodansha USA, Kodansha Comics, Kadokawa, MangaPlaza, Comikey")
-            setEnabled(preferences.getBoolean(DEDUPLICATE_CHAPTERS, false))
-        }
-        screen.addPreference(priorityPref)
-
-        dedupeSwitch.setOnPreferenceChangeListener { _, newValue ->
-            priorityPref.setEnabled(newValue as Boolean)
-            true
-        }
 
         val sortedDemographics = demographicNames.sortedBy { it.lowercase(Locale.ROOT) }.toTypedArray()
         val demographicPref = MultiSelectListPreference(screen.context).apply {
@@ -917,6 +928,14 @@ abstract class MangaDot :
         }
         screen.addPreference(adultGenrePref)
 
+        val showTagsPref = SwitchPreferenceCompat(screen.context).apply {
+            key = SHOW_TAGS_PREF
+            title = "Show Tags In Details"
+            summary = "Show tags after genres in manga details."
+            setDefaultValue(true)
+        }
+        screen.addPreference(showTagsPref)
+
         nsfwPref.setOnPreferenceChangeListener { _, newValue ->
             val newMode = newValue as String
             normalGenrePref.setEnabled(genres.isNotEmpty() && newMode == "none")
@@ -931,7 +950,7 @@ abstract class MangaDot :
             ?: throw IllegalStateException("Failed to decode RSC response")
         val routes = request.url.queryParameter("_routes")
         return if (routes != null) {
-            val routeElement = decoded.jsonObject[routes]
+            val routeElement = decoded.get(routes)
                 ?: throw IllegalStateException("Route '$routes' not found in RSC response")
             routeElement.parseAs()
         } else {
@@ -953,7 +972,7 @@ abstract class MangaDot :
                 flat.addAll(value)
                 start
             } else {
-                value.jsonPrimitive.int
+                value.int
             }
             if (head[0] == 'P') promises[head.drop(1).toInt()] = valueIndex
         }
@@ -968,8 +987,8 @@ abstract class MangaDot :
                 is JsonPrimitive -> if (el.isString) JsonPrimitive(el.content) else el
                 // Placeholder for a late value, or a pointer to a value sent earlier
                 is JsonArray -> when (el.firstOrNull()) {
-                    JsonPrimitive("P") -> promises[el[1].jsonPrimitive.int]?.let(::resolve)
-                    JsonPrimitive("Z") -> resolve(el[1].jsonPrimitive.int)
+                    JsonPrimitive("P") -> promises[el[1].int]?.let(::resolve)
+                    JsonPrimitive("Z") -> resolve(el[1].int)
                     else -> JsonArray(
                         el.map {
                             resolve((it as JsonPrimitive).int) ?: JsonNull
@@ -998,6 +1017,11 @@ private const val BROWSE_TYPE_PREF = "pref_browse_type"
 private const val BROWSE_STATUS_PREF = "pref_browse_status"
 private const val DEDUPLICATE_CHAPTERS = "pref_deduplicate_chapters"
 private const val PREFERRED_SCANLATORS = "pref_preferred_scanlators"
+private const val CHAPTER_RULES = "pref_chapter_rules"
+private const val CHAPTER_TITLE_LABELS = "pref_chapter_title_labels"
+private const val CHAPTER_TITLE_LABELS_DEFAULT = "[{labels}]"
 private const val EXCLUDE_DEMOGRAPHIC_PREF = "pref_exclude_demographic"
 private const val CONTENT_RATING_PREF = "pref_content_rating"
 private const val SHOW_TAGS_PREF = "pref_show_tags"
+
+private const val BOOKMARKS_LOGIN_REQUIRED = "Login through WebView to view bookmarks"

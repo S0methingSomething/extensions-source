@@ -1,0 +1,509 @@
+# Chapter Policy Engine — Full Design Specification
+
+**Version:** 1.0 (2026-11-22)
+**Scope:** `lib/selexpr`, `lib/chapterpolicy`, `src/en/toonkotsu`, `src/all/mangadotnet`
+**Purpose:** A complete, self-contained description of the rule-based chapter
+selection/scoring system used by the Toonkotsu and MangaDot manga extensions, so
+it can be reimplemented, ported, or extended without access to the source repo.
+
+---
+
+## 1. What this system does
+
+Manga sites expose multiple uploads ("chapters") for the same chapter number:
+different scanlation groups, partial/split uploads, ripped re-uploads, spam,
+alts. This system lets each extension decide, per chapter, **which uploads to
+keep, hide, rank, and how to decorate titles**, driven by a small rule language
+(`SelExpr`) that users can edit in the extension settings.
+
+The pipeline per series update:
+
+```
+raw uploads ──► candidate gate ──► bucket facts ──► hide rules ──► score/tier/veto
+                                                                    │
+likes (optional) ◄──────────────────────────────────────────────────┘
+                                                                    │
+                                     picks ◄── selection strategies ◘
+                                                                    │
+                                     display ◄── title label injection
+```
+
+Three layers, strictly separated:
+
+| Layer | Module | Responsibility |
+|---|---|---|
+| Expression engine | `lib/selexpr` (pure Kotlin) | Parse, compile, evaluate, specialize, bound the rule language. Knows nothing about manga. |
+| Policy framework | `lib/chapterpolicy` (depends on `selexpr`) | Generic per-item evaluation: adapters, bucket facts, likes-fetch-once, hiding/scoring/labeling, selection strategies. Knows nothing about any specific site. |
+| Extensions | `src/en/toonkotsu`, `src/all/mangadotnet` | Site DTOs, adapters, preferences, default rules, chapter title rendering. |
+
+---
+
+## 2. SelExpr — the rule language
+
+The full language reference now lives in **[SEL_SYNTAX_GUIDE.md](SEL_SYNTAX_GUIDE.md)**:
+line kinds (`score:`, `hide:`, `candidate:`, `tier(N):`, `veto(N):`,
+`label '<Text>':`, `let`, named/annotated variants, `when` gates, `allow`
+overrides), lexical rules, operator precedence, variables and typing,
+built-in functions, and the error contract (`SelExprException`). The
+remaining sections of this spec assume that syntax as given; section
+numbering continues unchanged below.
+
+---
+
+## 3. Engine internals (`lib/selexpr`)
+
+### 3.1 Public API
+
+```kotlin
+object SelExpr {
+    fun compile(source: String, knownVariables: Set<String>): Rules
+    fun compile(source: String, knownVariables: Map<String, VariableType>): Rules
+}
+
+class Rules {
+    val variables: Set<String>            // host vars referenced by score/hide/candidate/label lines
+    val candidateVariables: Set<String>   // subset referenced by candidate lines
+    val labels: List<String>              // declared label texts, in order
+    fun newFrame(): EvaluationFrame
+    fun score(bindings: Map<String, Any?>): Double     // convenience: frame + partial bind + score
+    fun score(frame: EvaluationFrame): Double
+    fun hides(bindings: Map<String, Any?>): Boolean
+    fun hides(frame: EvaluationFrame): Boolean          // ANY hide rule true
+    fun candidates(bindings: Map<String, Any?>): Boolean
+    fun candidates(frame: EvaluationFrame): Boolean     // ALL candidate rules true
+    fun matchedLabels(bindings: Map<String, Any?>): List<String>
+    fun matchedLabels(frame: EvaluationFrame): List<String>
+    fun scoreDependsOn(variable: String): Boolean
+    fun hideDependsOn(variable: String): Boolean
+    fun labelDependsOn(variable: String): Boolean
+    fun explain(bindings: Map<String, Any?>): Explanation  // debugging breakdown
+    fun explain(frame: EvaluationFrame): Explanation
+    fun specialize(constants: Map<String, Any?>): Rules // fold known constant values into the program
+}
+
+class EvaluationFrame {
+    fun set(name: String, value: Any?)   // null → "present but null"
+    fun clear()                          // forget all values + invalidate memos
+}
+```
+
+**Frame discipline (IMPORTANT):** `score/hides/candidates/matchedLabels` on a
+frame **throw** if a referenced variable was never `set` (absent ≠ null).
+`set(name, null)` marks the variable *present with null value*. Callers must
+bind every variable in `rules.variables` (guarding each set with
+`name in rules.variables` is the established pattern) before evaluating.
+Convenience overloads taking a `Map` only bind the keys present.
+
+**`explain()` breakdown (debugging):** returns an
+`Explanation(score, hidden, candidate, labels, winningTier, rules)`. `rules`
+holds one `RuleTrace` per compiled rule **in declaration order** with
+`id`, `description`, `kind` (`SCORE`/`FIXED`/`TIER`/`VETO`/`HIDE`/`CANDIDATE`/
+`LABEL`), `label` (label lines only), `weight` (FIXED/TIER/VETO; veto weights
+are negative), `contribution` (amount the rule added to the score; null for
+non-scoring kinds), `fired`, and `suppressed` — true when the rule's own
+condition held but a `when` gate or an `allow` override kept it from applying
+(suppression is detected by also evaluating the pre-gating expression kept on
+each rule). `winningTier` is the tier that contributed its weight
+(`TierTrace(id, description, weight)`; null when no tier fired). Trace totals
+always agree with `score()`/`hides()`/`candidates()`/`matchedLabels()` on the
+same frame; the hot-path calls remain allocation-free — `explain()` is the
+only allocating entry point.
+
+### 3.2 Compilation pipeline
+
+1. `stripComments` (string-safe, newline-preserving).
+2. `splitStatements`: re-split into statements, continuing across newlines
+   while `()`/`[]`/`when` braces stay open (strings skipped). Each statement
+   carries its absolute start line for error reporting.
+3. Lex + parse each statement by kind; `when` blocks are found by raw-text
+   brace scanning (lexed header condition + recursively-parsed body whose
+   statements inherit the gate). Expressions build a node tree through a
+   **hash-consing NodeFactory**: structurally identical sub-expressions are
+   interned to a single node (identity-keyed), so let-chains form DAGs, and
+   `and`/`or` operands are reordered by evaluation cost (text calls cheapest).
+4. Gate composition: named-rule `allow` conditions and inherited `when` gates
+   are folded into each final rule at compile time (`gate and rule`, or
+   `anyAllow ? 0.0 : rule` for exact scores).
+5. Literal folding: `==`/`!=`/`and`/`or`/ternary with literal operands fold.
+6. **Matcher planning:** every `includes`/`hasWord`/`hasGroup` call whose
+   needles are all resolvable literals (string literals, array literals, or
+   let-bound lists) is routed through a per-field **Aho-Corasick matcher plan**
+   (keyed by function+field). Needle sets beyond 64 spill to additional
+   64-bit-mask segments. Runtime-only needles (e.g. a LIST-typed variable) fall
+   back to the runtime implementation. `matches` regexes are compiled once at
+   parse time and stored on the node.
+7. `allow`-target validation (every target must be a declared rule or label).
+8. `Program` is immutable: rules, label rules, variable slots (alphabetical),
+   matcher count.
+
+### 3.3 Evaluation
+
+- `EvaluationFrame` stores variable values in typed arrays (numeric doubles,
+  booleans, objects, presence bytes) and **memoizes every node's result per
+  generation**; any `set`/`clear` bumps the generation, invalidating all memos.
+- Text calls (`includes`/`hasWord`) consult a per-matcher **LRU of 64** masks
+  keyed by the lowercased haystack — repeated probes of the same field with the
+  same text cost one cache hit.
+- `matches` uses the node's precompiled regex; `coalesce`/ternary/`and`/`or`
+  are lazy.
+
+### 3.4 Specialization
+
+`specialize(constants)` returns a new `Rules` where every reference to a
+constant variable is replaced by its literal value (constant folding through
+the same factory, so the DAG stays compact). Used to bake **series-scoped**
+data (title, slug, genres, preferred lists) into per-series rule instances while
+keeping one compiled program per rule source. Specialization preserves labels,
+hide/candidate rules, and all memo semantics. Compile cost is linear (all
+recursive walks — `hostVariables`, `evaluationCost` — are identity-keyed
+memoized; this was a real exponential-blowup bug once, do not regress it).
+
+### 3.5 Caching
+
+`CompiledRulesCache(variables)` — synchronized LRU (default 8) keyed by raw
+rule-source string; `getOrCompile(source)`/`clear()`. Extensions hold one cache
+per preference.
+
+> **History:** the engine once shipped an interval-bounds analysis
+> (`scoreBounds`/`hideBounds`) intended to reason about un-fetched likes. It was
+> removed: the extensions fetch likes eagerly whenever any rule depends on
+> `likes` (exact results beat interval approximations), and the bounds engine
+> was a recurring source of subtle unsoundness bugs.
+
+---
+
+## 4. BucketIndex and bucket facts
+
+`BucketIndex<T>(items, number, volume, group, pages, partial)` builds an O(N)
+index grouping uploads by **bucket** = (volume scope, integer chapter number,
+group) and precomputes per-item facts:
+
+| Fact | Type | Meaning |
+|---|---|---|
+| `isDecimal` | Boolean | item's chapter number is not an integer (e.g. 7.5) |
+| `parts` | Int | number of distinct decimal values in the item's (volume, integer part, group) bucket |
+| `fullExists` | Boolean | a full (non-decimal) upload of the same integer chapter exists **in the same group & volume** |
+| `fullSameGroup` | Boolean | alias of the same-bucket full-existence check |
+| `fullExistsAnyVolume` | Boolean | a full upload of the same integer chapter exists in any volume |
+| `fullPages` | Int? | max page count among full uploads in the local bucket |
+| `decimalPagesSum` | Int | sum of pages of distinct decimal uploads in the bucket |
+| `isCleanBody` | Boolean | `parts > 0 && fullPages != null && 0.75*fullPages <= decimalPagesSum <= 1.25*fullPages` |
+
+These power "split-upload" logic: a 7.5 upload that is a fragment of chapter 7
+can be hidden when the real 7 exists (`hide: isDecimal and fullExists and …`).
+The framework binds all 8 automatically **only when the rules reference them**.
+
+---
+
+## 5. Policy framework (`lib/chapterpolicy`)
+
+Package `keiyoushi.lib.chapterpolicy`. Pure Kotlin, `api(project(":lib:selexpr"))`.
+
+```kotlin
+public fun chapterAgeDays(nowMillis: Long, uploadedAtMillis: Long?): Double?
+// = uploadedAtMillis?.let { ((nowMillis - it).coerceAtLeast(0L) / 86_400_000.0) }
+
+public val BUCKET_FACT_VARIABLES: Set<String>  // the 8 names in §4
+
+public class ChapterAdapter<T>(
+    public val id: (T) -> String,
+    public val number: (T) -> Double?,
+    public val volume: (T) -> String?,
+    public val group: (T) -> String?,
+    public val pages: (T) -> Int?,
+    public val isPartial: (T) -> Boolean,
+    public val uploadedAtMillis: (T) -> Long?,
+    public val bindFields: (item: T, bind: (String, Any?) -> Unit) -> Unit,
+)
+
+public class PolicyResult<T>(
+    public val items: List<T>,          // ALL candidate-eligible items (hidden included)
+    public val hidden: Set<T>,
+    public val scores: Map<T, Double>,  // only for non-hidden items
+    public val labels: Map<T, List<String>>,
+    public val likes: Map<String, Int>?,
+) { public val visible: List<T> get() = items.filterNot { it in hidden } }
+
+public class ChapterPolicy<T>(
+    public val variables: Map<String, VariableType> = emptyMap(),
+    private val adapter: ChapterAdapter<T>,
+) {
+    public fun usesLikes(rules: Rules?): Boolean =
+        rules != null && (rules.scoreDependsOn("likes") ||
+            rules.hideDependsOn("likes") || rules.labelDependsOn("likes"))
+
+    public fun evaluate(
+        items: List<T>,
+        rules: Rules?,
+        nowMillis: Long,
+        fetchLikes: (() -> Map<String, Int>?)? = null,
+        forceLikes: Boolean = false,
+    ): PolicyResult<T>
+}
+```
+
+**`evaluate` pipeline:**
+1. `rules == null` → no evaluation; only fetch likes when `forceLikes && fetchLikes != null`; return empty hidden/scores/labels.
+2. **Candidate gate:** for each item, a fresh frame bound with
+   `adapter.bindFields` + `ageDays` guarded by `rules.candidateVariables`;
+   keep items where `rules.candidates(frame)` is true.
+3. Build `BucketIndex` over eligible items via the adapter accessors.
+4. `likesNeeded = usesLikes(rules) || forceLikes`; fetch likes **at most once**
+   via `fetchLikes`.
+5. Per item: `frame.clear()`; bind `adapter.bindFields` + `ageDays` guarded by
+   `rules.variables`; if likes needed bind `likes = likes?.get(id) ?: 0`;
+   if rules reference bucket facts, compute and bind all 8 (guarded).
+6. `rules.hides(frame)` → add to `hidden`; else record
+   `scores[item] = rules.score(frame)` and, when the program has labels,
+   `labels[item] = rules.matchedLabels(frame)`.
+
+All `bind` calls skip names outside the allowed set (exact semantics; binding
+an undeclared variable throws).
+
+### 5.1 Selection strategies (`ChapterSelection.kt`)
+
+```kotlin
+object ChapterSelection {
+    fun compareScoresDescending(l: Double, r: Double): Int   // NaN-safe: NaN sorts last
+    fun compareNullableRanks(l: Int?, r: Int?): Int          // null sorts last
+    fun preferredRank(preferences: List<String>, matches: (String) -> Boolean): Int?
+}
+
+fun <T> scoredUploadComparator(score, sourceRank, partial, isAlt): Comparator<T>
+// score desc → partial ASC (complete first) → sourceRank → isAlt ASC
+fun <T> builtInUploadComparator(sourceRank, partial, isAlt): Comparator<T>
+
+fun <T> selectPicks(uploads, scores: Map<T, Double>?, partial, isAlt, rowKey, sourceRank): Set<T>
+// sort with scored (scores!=null) or built-in comparator, then distinct by rowKey
+
+fun <T> filterOnePerGroup(visible, picks, rowKeyNoGroup, partial): List<T>
+// keeps picks; a partial pick is dropped only when its row (ignoring group)
+// already contains a complete pick
+
+fun <T> filterOnePerChapter(visible, picks, rowKeyNoGroup, winner: Comparator<T>): List<T>
+// per row (ignoring group) among picks: minWithOrNull(winner)
+
+fun <T> filterCopies(visible, picks, rowKeyNoGroup, size: (T) -> Double?, isCopyOf: (T, T) -> Boolean): List<T>
+// per row: sort by (inPicks desc, size desc); keep picks and anything not a
+// "copy" of something kept; drop the rest
+```
+
+A **row key** decides what "same chapter" means: `(volume, chapterNumber)` for
+one-per-chapter, `(volume, chapterNumber, group)` for one-per-group.
+
+### 5.2 Title labels
+
+```kotlin
+public fun formatChapterLabels(template: String, labels: List<String>): String
+// empty labels or blank template → ""; else template.replace("{labels}", labels.joinToString(" "))
+```
+
+Extension renders `"$baseName $suffix"` when the suffix is non-empty.
+
+---
+
+## 6. Toonkotsu integration
+
+Site: `toonkotsu.com` (private JSON API `/cdn/v1/...`). Source extends
+`KeiSource` + `ConfigurableSource`. Module deps: `lib:chapterpolicy` then
+`lib:selexpr`.
+
+### 6.1 Data model (DTOs)
+
+- `SeriesResponse.chapters: List<ChapterListDto>`; each `withAlts()` flattens
+  the group's uploads plus its `alts` into `ChapterDto`s (alts get
+  `parentId = original id` → `isAlt`).
+- `ChapterDto` exposes: `id`, `n` (site chapter number), `numericVolume`,
+  `groupName`/`groupSlug`, `chapterLabel`, `sourceCode`, `pageCount`,
+  `pixelWidth`, `uploadedAt` (`at`, nullable), `mb`, `partial`, plus
+  `row(byVolume, byGroup)` (row key) and `isCopyOf(other)` (same group,
+  partial, pages, w/f and size within 1.6×).
+- `series.scoringContext(showSpoilerTags)` = `{title, seriesSlug, genres, type, year, status, originalLanguage}` (+spoiler tags filter) — baked into rules via `specialize`.
+
+### 6.2 Per-update flow (`fetchMangaUpdate` → `chapterList`)
+
+1. `hid = url path segment 1` (5-char site id).
+2. Read prefs; compile rules via `CompiledRulesCache(CHAPTER_RULE_VARIABLES)`,
+   then `specialize(scoringContext + preferredSources + preferredGroups)`.
+3. `allUploads = chapters.flatMap { it.withAlts() }`;
+   `byVolume` = true when ≥3 chapter numbers span >1 volume.
+4. `policy = ChapterPolicy(CHAPTER_RULE_VARIABLES, chapterAdapter(sourceRank, groupRank))`.
+5. Likes: `forceLikes = rules == null && mode == ONE_PER_CHAPTER`;
+   if `policy.usesLikes(rules) || forceLikes` → `fetchLikes(seriesId)` =
+   `GET $baseUrl/api/manga/chapter-likes?seriesId=` → `Map<chapterId, count>`;
+   pass as `fetchLikes = likes?.let { { it } }` (fetch is eager because the
+   framework lambda is non-suspend).
+6. `report = policy.evaluate(eligibleUploads, rules, nowMs, fetchLikes, forceLikes)`.
+7. `picks = selectPicks(report.visible, scores, partial, isAlt, rowKey = row(byVolume), sourceRank)`.
+8. Mode (`PREF_CHAPTER_LIST`, default `ONE_PER_GROUP`):
+   - `"group"` → `filterOnePerGroup(visible, picks, row(byVolume, byGroup=false), partial)`
+   - `"chapter"` → `filterOnePerChapter(visible, picks, row, winnerComparator)`
+     where winner = score desc → partial asc → preferred-group rank → likes desc
+   - `"all"` → `filterCopies(visible, picks, row, mb, isCopyOf)`
+9. Map kept+dropped chapters to `SChapter` via
+   `toSChapter(mangaUrl, withSourceCode = upload !in picks, nameFormat, labelSuffix)`:
+   ALL chapters are returned; non-picks get their source code appended to the
+   scanlator field (`"Group (src)"`) instead of being dropped, so the app's own
+   filters can still see them; `labelSuffix` from `formatChapterLabels`.
+
+### 6.3 Adapter binding (per item)
+
+`bindFields` binds (guarded by `rules.variables`): `group, slug, source,
+partial, isAlt, size, pages, width, number, volume, chapter, sourceRank,
+groupRank`. The engine adds `ageDays`, `likes`, and the 8 bucket facts.
+Full variable map `CHAPTER_RULE_VARIABLES` (31 entries, typed) includes:
+`group, slug, source, partial, isAlt, size, pages, width, number, volume,
+chapter, ageDays, likes, sourceRank, groupRank, preferredSources,
+preferredGroups, title, seriesSlug, genres, type, year, status,
+originalLanguage` + the 8 bucket facts.
+
+### 6.4 Default rules
+
+`DefaultChapterRules.kt` ships a ~110-line program: width/BPP quality priors
+(CPT+PROMETHEE width function, Cauchy BPP saturation, Choquet aggregations),
+provenance tiers (official platforms → verified rippers → scanlation elites →
+MTL slop), log-residual anomaly vetoes, Bayesian likes score
+(`(8*likes)/(likes+15)` shaped), tier ladder with `POLICY_TIER_GAP = 100`, and
+split-upload hiding via bucket facts. Final score subtracts `1_000_000` when
+`partial`.
+
+### 6.5 Preferences (keys)
+
+| Key | Meaning |
+|---|---|
+| `pref_chapter_list` | mode: `group` / `chapter` / `all` (default `group`) |
+| `pref_chapter_rules` | rule source (validated on change; Toast on compile error) |
+| `pref_chapter_title_labels` | label template, default `[{labels}]` |
+| `pref_preferred_sources` / `pref_preferred_groups` | comma lists feeding `sourceRank`/`groupRank` + specialize constants (groups default `"Official"`) |
+| `pref_chapter_names` | `label` / `volume` / `volume_number` |
+| `show_hentai`, `pref_spoiler_tags`, `pref_original_languages`, `pref_excluded_tags`, `pref_english_covers` | browsing prefs |
+
+Settings screen order: **Chapter policy** block (1–6 above) first, then
+**Browsing**. The old "hidden groups and sources" pref was removed — express
+it as `hide:` rules. There is also a legacy one-time migration from
+`pref_deduplicate_chapters` (bool) to `pref_chapter_list`.
+
+---
+
+## 7. MangaDot integration
+
+Site: `mangadot.net`. `SChapter`-based (no custom DTOs for chapters).
+
+- `selectFinalChapters(chapters, deduplicate, rules, title, preferredScanlators, labelTemplate, now)`:
+  - If `deduplicate`: `rules.specialize({title, preferredScanlators})` →
+    `ChapterPolicy(adapter).evaluate(chapters, rules, now)` → for each
+    `chapter_number` group of `report.visible`: if number ≤ 0 or group size 1
+    keep all; else **strict-max** loop — `bestScore` starts `0.0`,
+    `ruleWinner = null`, `tied = rules == null`; a chapter wins only when its
+    score is **strictly** greater; equal scores mark `tied = true`. If tied,
+    fall back to scanlator priority patterns (user list + built-in official
+    patterns, first `containsMatchIn` on the lowercased scanlator), else first
+    in group.
+  - Labels: decorate kept chapters with `formatChapterLabels` when template
+    non-blank.
+  - Always: pad `null` scanlators with `'\u200B'` filler when any scanlator
+    exists (app treats null scanlator as "unknown" otherwise).
+- Page counts come from `SChapter.memo[CHAPTER_PAGE_COUNT_MEMO =
+  "mangadotnet_page_count"]` (written during parse); `VOLUME_SCOPE =
+  "mangadotnet"` (no volume data → all items one volume scope).
+- Adapter binds `scanlator`, `source` (parsed from chapter url JSON), `number`;
+  `uploadedAtMillis = date_upload.takeIf { it > 0 }`.
+- Prefs: `pref_deduplicate_chapters` (switch, gates everything below),
+  `pref_scanlator_priority`, `pref_chapter_rules` (validated),
+  `pref_chapter_title_labels` (default `[{labels}]`). Rules have **no default**
+  here (empty → engine short-circuits; behavior identical to no framework).
+- NOTE: unlike Toonkotsu, `candidate:` lines here apply **after** dedupe
+  input (engine unification) — keep default rules empty or write candidates
+  accordingly.
+
+---
+
+## 8. Performance invariants (learned the hard way)
+
+1. **Likes are fetched eagerly when `usesLikes`** (any of
+   `scoreDependsOn`/`hideDependsOn`/`labelDependsOn`("likes")) — exact results
+   beat interval approximations in the hot path. (The removed bounds engine was
+   ~10–50× evaluation cost per call; never reintroduce per-item analysis.)
+2. Every recursive compile/eval walk must be **memoized per node identity**
+   (`hostVariables`, `evaluationCost`, evaluator node values). Fan-out let
+   chains are exponential without this (a 26-deep fan-out graph once took 10s
+   to compile).
+3. Regexes compile **once** at parse; matchers are Aho-Corasick with LRU
+   masks; `normalize` is LRU-cached. Keep it that way.
+4. Specialize is per-fetch and cheap (linear, hash-consed); compile is cached
+   by raw source (LRU 8).
+5. Measured reference (312 realistic uploads, desktop JVM, the user's 291-line
+   heavy rule): ~0.5 ms/upload evaluate; default rules ~0.2 ms/upload. On
+   device expect 5–8× slower. Chapter list load went from 20s+ to ~1–3s.
+
+---
+
+## 9. Testing strategy
+
+- **Unit tests:** `lib/selexpr` (language, errors, matchers, cache, heavy
+  linear/fan-out programs with `@Test(timeout=…)` regression against
+  exponential walks, `RuleStructureTest` for the layout features — multi-line
+  statements, list needles, `when` gates, `allow` overrides, line numbers,
+  `RuleExplainTest` for rule ids/descriptions and the `explain()` breakdown
+  (suppression traces, tier winner, score-agreement grid)),
+  `lib/chapterpolicy` (engine pipeline, likes-once, selection strategies), both
+  extensions (winner comparators, default-rule invariants like tier-gap score
+  dominance, label decoration).
+- **Property tests (kotest-property 6.2.7, plain JUnit4 `checkAll` inside
+  `runTest`):**
+  - random rule programs compile and evaluate cleanly;
+  - Aho-Corasick ≡ substring scan over hostile texts;
+  - `normalize` idempotence over hostile unicode (note: only *Latin* combining
+    marks are stripped by design);
+  - likes fetched ≤ 1× on random batches; `selectPicks` never drops rows,
+    ≤1 per row, NaN-safe; comparator laws; `filterCopies` never removes picks.
+- **Golden values** (must never change): for the user's heavy rule
+  specialized with `{title: "Genius Archer's Livestreaming",
+  seriesSlug: "genius-archers-livestreaming", preferredSources: [],
+  preferredGroups: []}` and frame `group='Flame Scans', likes=10.0, …`:
+  `candidates=true, hides=false, score=2547.614616684339`.
+- **Quality gates (all three modules fail the build on violation):**
+  Kotlin compiles with `allWarningsAsErrors`, progressive mode, `-Wextra`,
+  `-Xjsr305=strict` (plus `explicitApi()` on `lib/selexpr`); detekt **2.0.0-alpha.6**
+  (`dev.detekt`) runs with full type resolution on both source sets and is
+  wired into `check` alongside `lintDebug` (strict: `abortOnError`,
+  `warningsAsErrors`, `checkAllWarnings`, `checkTestSources`);
+  `koverVerify` enforces an 85% branch-coverage floor on `lib/selexpr`;
+  a `verifyNoSuppressions` anti-cheat task fails on any unapproved
+  `@Suppress`/`@SuppressLint` (allowlist is empty — fix the finding, never
+  suppress it). `lib/selexpr/detekt.yml` thresholds are deliberately
+  calibrated to the interpreter's dense dispatch functions and documented in
+  the file; extension copies are calibrated for monolithic-class /
+  wire-format-DTO idioms. Never add a `@Suppress` to pass these gates.
+
+---
+
+## 10. Repo conventions to respect (CONTRIBUTING.md)
+
+- `@Serializable` DTOs are **regular classes** (not `data class`), fields
+  `private` where possible, `@SerialName` only when keys differ.
+- No local `Json` instances — use `keiyoushi.utils` helpers (`parseAs<T>()`,
+  `JsonElement.get(…)`/`.int` accessors instead of manual
+  `.jsonObject[...]?.jsonPrimitive?.int` chains).
+- This fork's `settings.gradle.kts` loads only the maintained modules
+  (`toonkotsu`, `mangadotnet`); `loadAllIndividualExtensions()` is commented
+  out — flip it back on to build the full upstream catalog.
+- Sources extend `KeiSource`; metadata (name/lang/id/baseUrl) is injected by
+  KSP from `build.gradle.kts` `source {}` blocks — never declared manually.
+- Always `Locale.ROOT` for lowercasing/uppercasing.
+- Don't touch `core/`, `compiler/`, `common/`, build logic for source tasks.
+- Run `./gradlew :<module>:lintRelease` for every touched Android module and
+  `:lib:<module>:test` for shared libs.
+
+## 11. Adding a new source to the framework (recipe)
+
+1. Add `implementation(project(":lib:chapterpolicy"))` to the module.
+2. Define the variable map (site fields + any series constants + the 8 bucket
+   facts if wanted) and a default rule source (or none).
+3. Implement `ChapterAdapter<YourItem>` (13-ish bindFields; engine does
+   ageDays/likes/facts).
+4. In chapter parsing: compile via `CompiledRulesCache(variables)`,
+   `specialize(seriesConstants)`, then `policy.evaluate(...)`.
+5. Pick selection strategies (§5.1) and render titles; wire a rules
+   `EditTextPreference` (validate on change, Toast compile errors) and a label
+   template pref. Group them first in the screen under "Chapter policy".

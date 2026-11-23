@@ -5,6 +5,7 @@ import keiyoushi.utils.MarkdownDescription
 import keiyoushi.utils.parseAs
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNames
@@ -14,6 +15,7 @@ import kotlinx.serialization.json.JsonTransformingSerializer
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.serializer
+import java.util.Locale
 
 @Serializable
 class Data<T>(
@@ -177,7 +179,6 @@ class Manga(
     private val animeNewsNetworkId: Long? = null,
     @SerialName("mangadex_id")
     private val mangadexID: String? = null,
-    @SerialName("year")
     private val year: Int? = null,
     @SerialName("chapter_count")
     private val chapterCount: Int? = null,
@@ -191,8 +192,8 @@ class Manga(
     private val artists: String? = null,
 ) {
     companion object {
-        private val multipleNewlinesRegex = Regex("\n{3,}")
-        private val listRegex = Regex("\n\n(-|•|\\d+\\.)")
+        private val multipleNewlinesRegex = Regex("""\n{3,}""")
+        private val listRegex = Regex("""\n\n(-|•|\d+\.)""")
     }
 
     fun toSManga(baseUrl: String, showTags: Boolean = true, extraVolumeCount: Int? = null) = SManga.create().apply {
@@ -207,12 +208,8 @@ class Manga(
                 null
             }
         }
-        author = authors?.let { it ->
-            runCatching { it.parseAs<List<String>>().joinToString() }.getOrNull()?.let { "\u200B$it" }
-        }
-        artist = artists?.let { it ->
-            runCatching { it.parseAs<List<String>>().joinToString() }.getOrNull()?.let { "\u200B\u200B$it" }
-        }
+        author = authors?.let { list -> parseNameList(list)?.let { "\u200B$it" } }
+        artist = artists?.let { list -> parseNameList(list)?.let { "\u200B\u200B$it" } }
         genre = buildList {
             when (this@Manga.origin) {
                 "JP" -> add("Manga")
@@ -224,12 +221,12 @@ class Manga(
             if (showTags) {
                 this@Manga.tags.flatMap { it.tags }
                     .map { it.name.trim() }
-                    .sortedBy { it.lowercase() }
+                    .sortedBy { it.lowercase(Locale.ROOT) }
                     .forEach { add(it) }
             }
         }.joinToString()
         status = when {
-            else -> when (this@Manga.status?.lowercase()) {
+            else -> when (this@Manga.status?.lowercase(Locale.ROOT)) {
                 "ongoing" -> SManga.ONGOING
                 "completed" -> SManga.COMPLETED
                 "hiatus" -> SManga.ON_HIATUS
@@ -384,3 +381,9 @@ class FacetTagItem(
 class TagsResponse(
     val categories: List<TagCategory> = emptyList(),
 )
+
+internal fun parseNameList(json: String): String? = try {
+    json.parseAs<List<String>>().joinToString()
+} catch (_: SerializationException) {
+    null
+}

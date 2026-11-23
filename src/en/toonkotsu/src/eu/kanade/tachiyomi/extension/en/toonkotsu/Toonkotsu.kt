@@ -1,6 +1,8 @@
 package eu.kanade.tachiyomi.extension.en.toonkotsu
 
+import android.text.InputType
 import android.util.Base64
+import android.widget.Toast
 import androidx.preference.EditTextPreference
 import androidx.preference.ListPreference
 import androidx.preference.MultiSelectListPreference
@@ -15,6 +17,17 @@ import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
+import keiyoushi.lib.chapterpolicy.ChapterAdapter
+import keiyoushi.lib.chapterpolicy.ChapterPolicy
+import keiyoushi.lib.chapterpolicy.ChapterSelection
+import keiyoushi.lib.chapterpolicy.filterCopies
+import keiyoushi.lib.chapterpolicy.filterOnePerChapter
+import keiyoushi.lib.chapterpolicy.filterOnePerGroup
+import keiyoushi.lib.chapterpolicy.formatChapterLabels
+import keiyoushi.lib.chapterpolicy.selectPicks
+import keiyoushi.lib.selexpr.CompiledRulesCache
+import keiyoushi.lib.selexpr.Rules
+import keiyoushi.lib.selexpr.SelExprException
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.post
@@ -38,6 +51,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.asResponseBody
 import okio.buffer
+import kotlin.time.Clock
 
 @Source
 abstract class Toonkotsu :
@@ -50,6 +64,8 @@ abstract class Toonkotsu :
             editor.apply()
         }
     }
+
+    private val chapterRulesCache = CompiledRulesCache(CHAPTER_RULE_VARIABLES)
 
     private val showAdult get() = preferences.getBoolean(PREF_ADULT, false)
 
@@ -177,9 +193,20 @@ abstract class Toonkotsu :
         if (englishCovers && !data.series.isEnglishOriginal) {
             details.thumbnail_url = covers?.await()?.earliestEnglishUrl(baseUrl) ?: details.thumbnail_url.takeIf { fetchDetails }
         }
-        // One per chapter ranks by likes, a request of its own
-        val needsLikes = preferences.getString(PREF_CHAPTER_LIST, ONE_PER_GROUP) == ONE_PER_CHAPTER
-        SMangaUpdate(details, if (fetchChapters || !needsLikes) chapterList(data, manga.url) else chapters)
+        val mode = preferences.getString(PREF_CHAPTER_LIST, ONE_PER_GROUP)!!
+        val preferredSources = commaList(PREF_PREFERRED_SOURCES, "")
+        val preferredGroups = commaList(PREF_PREFERRED_GROUPS, DEFAULT_PREFERRED_GROUPS)
+        val rules = chapterRules()?.specialize(
+            ruleConstants(data.series, preferredSources, preferredGroups),
+        )
+        // One per chapter ranks by likes, and so may scoring rules; either may need the extra request
+        val mayNeedLikes = mode == ONE_PER_CHAPTER || rules?.variables?.contains("likes") == true
+        val updatedChapters = if (fetchChapters || !mayNeedLikes) {
+            chapterList(data, manga.url, rules, preferredSources, preferredGroups)
+        } else {
+            chapters
+        }
+        SMangaUpdate(details, updatedChapters)
     }
 
     // The site's Covers tab
@@ -188,52 +215,124 @@ abstract class Toonkotsu :
     // The site's Details tab and External Links; `{"available":false}` when it has none
     private suspend fun fetchMangabaka(hid: String): MangabakaDto = client.get("$baseUrl/api/v1/series/$hid/mangabaka", Fetch.XHR).parseAs()
 
-    private suspend fun chapterList(data: SeriesResponse, mangaUrl: String): List<SChapter> {
+    private suspend fun chapterList(
+        data: SeriesResponse,
+        mangaUrl: String,
+        rules: Rules?,
+        preferredSources: List<String>,
+        preferredGroups: List<String>,
+    ): List<SChapter> {
         val allUploads = data.chapters.flatMap { it.withAlts() }
         // The site splits rows by volume when 3+ chapter numbers span several volumes
         val byVolume = allUploads.filter { it.n != null && it.numericVolume != null }
             .groupBy({ it.n }, { it.numericVolume })
             .count { (_, volumes) -> volumes.distinct().size > 1 } >= 3
-        val hiddenGroups = commaList(PREF_HIDDEN_GROUPS, "")
-        val uploads = allUploads.filterNot { upload -> hiddenGroups.any { upload.isFromSource(it) || upload.isFromGroup(it) } }
-        val preferredSources = commaList(PREF_PREFERRED_SOURCES, "")
-        val sourceRank = { upload: ChapterDto -> preferredSources.rankOf(upload::isFromSource) }
+        val mode = preferences.getString(PREF_CHAPTER_LIST, ONE_PER_GROUP)!!
+        val sourceRank: (ChapterDto) -> Int? = { upload ->
+            ChapterSelection.preferredRank(preferredSources) { upload.isFromSource(it) }
+        }
+        val groupRank: (ChapterDto) -> Int? = { upload ->
+            ChapterSelection.preferredRank(preferredGroups) { upload.isFromGroup(it) }
+        }
+        val nowMs = Clock.System.now().toEpochMilliseconds()
+        val eligibleUploads = allUploads
+        // Rules reading likes always need the extra request; exact results beat interval approximations
+        val policy = chapterPolicy(sourceRank, groupRank)
+        val forceLikes = rules == null && mode == ONE_PER_CHAPTER
+        val likes = if (policy.usesLikes(rules) || forceLikes) fetchLikes(data.series.id) else null
+        val report = policy.evaluate(
+            items = eligibleUploads,
+            rules = rules,
+            nowMillis = nowMs,
+            fetchLikes = likes?.let { { it } },
+            forceLikes = forceLikes,
+        )
+        val visibleUploads = report.visible
         // One upload per row, in the site's order; preferred sources sit where the site's own preferred source does
-        val picks = uploads.sortedWith(compareBy({ it.partial }, sourceRank, { it.parentId != null }))
-            .distinctBy { it.row(byVolume) }
-            .toSet()
-        val chapterList = when (preferences.getString(PREF_CHAPTER_LIST, ONE_PER_GROUP)) {
+        val picks = selectPicks(
+            uploads = visibleUploads,
+            scores = if (rules == null) null else report.scores,
+            partial = { it.partial },
+            isAlt = { it.parentId != null },
+            rowKey = { it.row(byVolume) },
+            sourceRank = sourceRank,
+        )
+        val chapterList = when (mode) {
             ONE_PER_GROUP -> {
-                val complete = picks.filterNot { it.partial }.mapTo(HashSet()) { it.row(byVolume, byGroup = false) }
                 // The site hides a partial-only row when another group has the full chapter
-                uploads.filter { it in picks && (!it.partial || it.row(byVolume, byGroup = false) !in complete) }
+                filterOnePerGroup(visibleUploads, picks, { it.row(byVolume, byGroup = false) }, { it.partial })
             }
             ONE_PER_CHAPTER -> {
-                val preferredGroups = commaList(PREF_PREFERRED_GROUPS, DEFAULT_PREFERRED_GROUPS)
-                // The site's per-chapter likes, its only user rank for uploads
-                val likes = fetchLikes(data.series.id)
-                uploads.filter { it in picks }
-                    .groupBy { it.row(byVolume, byGroup = false) }
-                    .map { (_, same) ->
-                        same.sortedWith(
-                            compareBy<ChapterDto>({ it.partial }, { preferredGroups.rankOf(it::isFromGroup) })
-                                .thenByDescending { likes[it.id.toString()] ?: 0 },
-                        ).first()
-                    }
+                val winnerComparator = chapterRuleWinnerComparator(
+                    score = if (rules == null) {
+                        { 0.0 }
+                    } else {
+                        { upload -> report.scores.getValue(upload) }
+                    },
+                    preferredGroups = preferredGroups,
+                    likes = report.likes.orEmpty(),
+                )
+                filterOnePerChapter(visibleUploads, picks, { it.row(byVolume, byGroup = false) }, winnerComparator)
             }
             else -> {
-                val rows = uploads.groupBy { it.row(byVolume, byGroup = false) }.values
-                val copies = rows.flatMapTo(HashSet()) { row ->
-                    val kept = mutableListOf<ChapterDto>()
-                    row.sortedWith(compareByDescending<ChapterDto> { it in picks }.thenByDescending { it.mb ?: 0.0 }).filter { upload ->
-                        (upload !in picks && kept.any(upload::isCopyOf)).also { if (!it) kept += upload }
-                    }
-                }
-                uploads.filterNot { it in copies }
+                filterCopies(visibleUploads, picks, { it.row(byVolume, byGroup = false) }, { it.mb }, { upload, kept -> upload.isCopyOf(kept) })
             }
         }
         val nameFormat = preferences.getString(PREF_CHAPTER_NAMES, NAME_LABEL)!!
-        return chapterList.map { it.toSChapter(mangaUrl, withSourceCode = it !in picks, nameFormat) }
+        val labelTemplate = preferences.getString(PREF_TITLE_LABELS, DEFAULT_TITLE_LABELS).orEmpty()
+        return chapterList.map { upload ->
+            val labelSuffix = report.labels[upload]
+                ?.let { formatChapterLabels(labelTemplate, it) }
+                .orEmpty()
+            upload.toSChapter(mangaUrl, withSourceCode = upload !in picks, nameFormat, labelSuffix)
+        }
+    }
+
+    private fun chapterPolicy(
+        sourceRank: (ChapterDto) -> Int?,
+        groupRank: (ChapterDto) -> Int?,
+    ): ChapterPolicy<ChapterDto> = ChapterPolicy(CHAPTER_RULE_VARIABLES, chapterAdapter(sourceRank, groupRank))
+
+    private fun chapterAdapter(
+        sourceRank: (ChapterDto) -> Int?,
+        groupRank: (ChapterDto) -> Int?,
+    ): ChapterAdapter<ChapterDto> = ChapterAdapter(
+        id = { it.id.toString() },
+        number = { it.n },
+        volume = { it.numericVolume?.toString() },
+        group = { it.groupName },
+        pages = { it.pageCount },
+        isPartial = { it.partial },
+        uploadedAtMillis = { it.uploadedAt },
+        bindFields = { upload, bind ->
+            bind("group", upload.groupName)
+            bind("slug", upload.groupSlug)
+            bind("source", upload.sourceCode)
+            bind("partial", upload.partial)
+            bind("isAlt", upload.parentId != null)
+            bind("size", upload.mb)
+            bind("pages", upload.pageCount)
+            bind("width", upload.pixelWidth)
+            bind("number", upload.n)
+            bind("volume", upload.numericVolume)
+            bind("chapter", upload.chapterLabel)
+            bind("sourceRank", sourceRank(upload))
+            bind("groupRank", groupRank(upload))
+        },
+    )
+
+    private fun chapterRules(): Rules? = preferences.getString(PREF_CHAPTER_RULES, DEFAULT_CHAPTER_RULES)
+        ?.takeIf { it.isNotBlank() }
+        ?.let(chapterRulesCache::getOrCompile)
+
+    private fun ruleConstants(
+        series: SeriesDto,
+        preferredSources: List<String>,
+        preferredGroups: List<String>,
+    ): Map<String, Any?> = buildMap {
+        putAll(series.scoringContext(showSpoilerTags))
+        put("preferredSources", preferredSources)
+        put("preferredGroups", preferredGroups)
     }
 
     private suspend fun fetchLikes(seriesId: Long): Map<String, Int> {
@@ -244,8 +343,6 @@ abstract class Toonkotsu :
     }
 
     private fun commaList(key: String, default: String) = preferences.getString(key, default).orEmpty().split(',').map(String::trim).filter(String::isNotEmpty)
-
-    private fun List<String>.rankOf(matches: (String) -> Boolean) = indexOfFirst(matches).takeIf { it >= 0 } ?: size
 
     override suspend fun fetchRelatedMangaList(manga: SManga): List<SManga> {
         val hid = getMangaUrl(manga).toHttpUrl().pathSegments[1]
@@ -259,6 +356,11 @@ abstract class Toonkotsu :
             Page(index, imageUrl = "$baseUrl${page.src}#${page.k}.${page.n}")
         }
     }
+
+    private val unlockMutex = Mutex()
+
+    @Volatile
+    private var unlocks = 0
 
     private suspend fun fetchChapter(id: String, chapterUrl: String, unlocked: Boolean = false): ChapterResponse {
         val unlocksBefore = unlocks
@@ -276,17 +378,13 @@ abstract class Toonkotsu :
         return fetchChapter(id, chapterUrl, unlocked = true)
     }
 
-    private val unlockMutex = Mutex()
-
-    @Volatile
-    private var unlocks = 0
-
     // Site's "Confirm you're human" reader check
     private suspend fun unlock(chapterUrl: String, unlocksBefore: Int) = unlockMutex.withLock {
-        if (unlocks != unlocksBefore) return@withLock
-        val token = getTurnstileToken(url = chapterUrl, siteKey = TURNSTILE_SITE_KEY)
-        client.post("$baseUrl/api/manga/unlock", fetch = Fetch.XHR, body = UnlockBody(token).toJsonRequestBody()).close()
-        unlocks++
+        if (unlocks == unlocksBefore) {
+            val token = getTurnstileToken(url = chapterUrl, siteKey = TURNSTILE_SITE_KEY)
+            client.post("$baseUrl/api/manga/unlock", fetch = Fetch.XHR, body = UnlockBody(token).toJsonRequestBody()).close()
+            unlocks++
+        }
     }
 
     private fun decryptImage(chain: Interceptor.Chain): Response {
@@ -309,7 +407,13 @@ abstract class Toonkotsu :
     override fun getFilterList(data: JsonElement?): FilterList {
         val facets = data?.parseAs<FacetsDto>()
         val tags = facets?.genres.orEmpty()
-            .filterNot { it.name in HIDDEN_TAGS || (!showAdult && (it.isAdult || it.name in ADULT_TAGS)) }
+            .filterNot { tag ->
+                when {
+                    tag.name in HIDDEN_TAGS -> true
+                    showAdult -> false
+                    else -> tag.isAdult || tag.name in ADULT_TAGS
+                }
+            }
         val (themes, genres) = tags.partition { it.category != null }
         return FilterList(
             listOfNotNull(
@@ -331,6 +435,92 @@ abstract class Toonkotsu :
     }
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
+        // Chapter policy
+        ListPreference(screen.context).apply {
+            key = PREF_CHAPTER_LIST
+            title = "Chapter list"
+            entries = arrayOf("All versions, like the site's version picker", "One per group, like the site's list", "One per chapter")
+            entryValues = arrayOf(ALL_UPLOADS, ONE_PER_GROUP, ONE_PER_CHAPTER)
+            summary = "%s"
+            setDefaultValue(ONE_PER_GROUP)
+        }.let(screen::addPreference)
+
+        EditTextPreference(screen.context).apply {
+            key = PREF_CHAPTER_RULES
+            title = "Chapter scoring rules"
+            summary = "The whole chapter policy, one rule per line: `score:`, `hide:`, `candidate:`, `label '<Text>':`, " +
+                "`tier(<points>):`, `veto(<points>):`, `<points>:` or `let <name> =` followed by an expression. " +
+                "Uploads of a chapter are ranked by the summed scores; `hide:` rules remove uploads in every mode"
+            dialogTitle = "Chapter scoring rules"
+            dialogMessage = """
+                Available values:
+                Uploads: group, slug, source, partial, isAlt, size, pages, width, number, volume, ageDays, likes, chapter
+                Series: title, seriesSlug, genres, year, type, originalLanguage, status
+                Preferences: preferredSources, preferredGroups
+                Ranks: sourceRank, groupRank (0-based when matched, null otherwise)
+                Bucket facts: isDecimal, parts, fullExists, fullSameGroup, fullExistsAnyVolume, fullPages, decimalPagesSum, isCleanBody
+            """.trimIndent()
+            setDefaultValue(DEFAULT_CHAPTER_RULES)
+            setOnBindEditTextListener { editText ->
+                editText.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                editText.setLines(8)
+            }
+            setOnPreferenceChangeListener { _, newValue ->
+                val source = newValue as? String ?: ""
+                try {
+                    chapterRulesCache.clear()
+                    if (source.isNotBlank()) chapterRulesCache.getOrCompile(source)
+                    true
+                } catch (e: SelExprException) {
+                    Toast.makeText(screen.context, e.message, Toast.LENGTH_LONG).show()
+                    false
+                }
+            }
+        }.let(screen::addPreference)
+
+        EditTextPreference(screen.context).apply {
+            key = PREF_TITLE_LABELS
+            title = "Chapter title labels"
+            summary = "Adds text to chapter titles from matching `label '<Text>': <expression>` lines in the scoring rules. " +
+                "The template may use {labels} for the matched label texts (space-separated), e.g. '[{labels}]'. " +
+                "Leave the template empty to keep titles untouched"
+            dialogTitle = "Chapter title labels"
+            setDefaultValue(DEFAULT_TITLE_LABELS)
+        }.let(screen::addPreference)
+
+        EditTextPreference(screen.context).apply {
+            key = PREF_PREFERRED_GROUPS
+            title = "Preferred groups"
+            summary = "Group names, comma-separated. Feeds the groupRank and preferredGroups values in the rules; " +
+                "One per chapter shows the first listed group that has a complete upload. " +
+                "Default: $DEFAULT_PREFERRED_GROUPS, the site's official releases"
+            dialogTitle = "Preferred groups"
+            setDefaultValue(DEFAULT_PREFERRED_GROUPS)
+        }.let(screen::addPreference)
+
+        EditTextPreference(screen.context).apply {
+            key = PREF_PREFERRED_SOURCES
+            title = "Preferred sources"
+            summary = "Source codes, comma-separated, as shown in parentheses in All versions. " +
+                "Feeds the sourceRank and preferredSources values in the rules"
+            dialogTitle = "Preferred sources"
+            setDefaultValue("")
+        }.let(screen::addPreference)
+
+        ListPreference(screen.context).apply {
+            key = PREF_CHAPTER_NAMES
+            title = "Chapter names"
+            entries = arrayOf(
+                "As on the site (e.g. 'Chapter 25', 'Finale')",
+                "With volume (e.g. 'Vol.3 Chapter 25', 'Vol.3 Finale')",
+                "With volume and number (e.g. 'Vol.3 Chapter 25', 'Vol.3 Ch.26 Finale')",
+            )
+            entryValues = arrayOf(NAME_LABEL, NAME_VOLUME, NAME_VOLUME_NUMBER)
+            summary = "%s"
+            setDefaultValue(NAME_LABEL)
+        }.let(screen::addPreference)
+
+        // Browsing
         SwitchPreferenceCompat(screen.context).apply {
             key = PREF_ADULT
             title = "Show 18+ content"
@@ -355,71 +545,17 @@ abstract class Toonkotsu :
             setDefaultValue("")
         }.let(screen::addPreference)
 
-        val preferredGroups = EditTextPreference(screen.context).apply {
-            key = PREF_PREFERRED_GROUPS
-            title = "Preferred groups"
-            summary = "Group names, comma-separated. One per chapter shows the first listed group that has a complete upload. " +
-                "Default: $DEFAULT_PREFERRED_GROUPS, the site's official releases"
-            dialogTitle = "Preferred groups"
-            setDefaultValue(DEFAULT_PREFERRED_GROUPS)
-            setEnabled(preferences.getString(PREF_CHAPTER_LIST, ONE_PER_GROUP) == ONE_PER_CHAPTER)
-        }
-
-        ListPreference(screen.context).apply {
-            key = PREF_CHAPTER_LIST
-            title = "Chapter list"
-            entries = arrayOf("All versions, like the site's version picker", "One per group, like the site's list", "One per chapter")
-            entryValues = arrayOf(ALL_UPLOADS, ONE_PER_GROUP, ONE_PER_CHAPTER)
-            summary = "%s"
-            setDefaultValue(ONE_PER_GROUP)
-            setOnPreferenceChangeListener { _, newValue ->
-                preferredGroups.setEnabled(newValue == ONE_PER_CHAPTER)
-                true
-            }
-        }.let(screen::addPreference)
-
-        screen.addPreference(preferredGroups)
-
-        EditTextPreference(screen.context).apply {
-            key = PREF_HIDDEN_GROUPS
-            title = "Hidden groups and sources"
-            summary = "Group names or source codes, comma-separated. Their uploads are left out of the chapter list"
-            dialogTitle = "Hidden groups and sources"
-            setDefaultValue("")
-        }.let(screen::addPreference)
-
-        EditTextPreference(screen.context).apply {
-            key = PREF_PREFERRED_SOURCES
-            title = "Preferred sources"
-            summary = "Source codes, comma-separated, as shown in parentheses in All versions. Picks which copy of a chapter a group shows"
-            dialogTitle = "Preferred sources"
-            setDefaultValue("")
-        }.let(screen::addPreference)
-
-        ListPreference(screen.context).apply {
-            key = PREF_CHAPTER_NAMES
-            title = "Chapter names"
-            entries = arrayOf(
-                "As on the site (e.g. 'Chapter 25', 'Finale')",
-                "With volume (e.g. 'Vol.3 Chapter 25', 'Vol.3 Finale')",
-                "With volume and number (e.g. 'Vol.3 Chapter 25', 'Vol.3 Ch.26 Finale')",
-            )
-            entryValues = arrayOf(NAME_LABEL, NAME_VOLUME, NAME_VOLUME_NUMBER)
-            summary = "%s"
-            setDefaultValue(NAME_LABEL)
+        SwitchPreferenceCompat(screen.context).apply {
+            key = PREF_SPOILER_TAGS
+            title = "Show spoiler tags"
+            summary = "Include tags the site marks as spoilers in the genres"
+            setDefaultValue(false)
         }.let(screen::addPreference)
 
         SwitchPreferenceCompat(screen.context).apply {
             key = PREF_ENGLISH_COVERS
             title = "Prefer English covers"
             summary = "From the site's Covers tab"
-            setDefaultValue(false)
-        }.let(screen::addPreference)
-
-        SwitchPreferenceCompat(screen.context).apply {
-            key = PREF_SPOILER_TAGS
-            title = "Show spoiler tags"
-            summary = "Include tags the site marks as spoilers in the genres"
             setDefaultValue(false)
         }.let(screen::addPreference)
     }
@@ -434,8 +570,10 @@ abstract class Toonkotsu :
         private const val PREF_CHAPTER_LIST = "pref_chapter_list"
         private const val PREF_PREFERRED_SOURCES = "pref_preferred_sources"
         private const val PREF_PREFERRED_GROUPS = "pref_preferred_groups"
-        private const val PREF_HIDDEN_GROUPS = "pref_hidden_groups"
         private const val PREF_ENGLISH_COVERS = "pref_english_covers"
+        private const val PREF_CHAPTER_RULES = "pref_chapter_rules"
+        private const val PREF_TITLE_LABELS = "pref_chapter_title_labels"
+        private const val DEFAULT_TITLE_LABELS = "[{labels}]"
         private const val DEFAULT_PREFERRED_GROUPS = "Official"
         private const val ALL_UPLOADS = "all"
         private const val ONE_PER_GROUP = "group"

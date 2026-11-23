@@ -1,0 +1,1060 @@
+package keiyoushi.lib.selexpr
+
+import java.util.Collections
+import java.util.Locale
+import java.util.WeakHashMap
+
+internal enum class ValueType {
+    UNKNOWN,
+    NUMBER,
+    BOOLEAN,
+    STRING,
+    LIST,
+    NULL,
+}
+
+// Builtin names repeat across matcher planning, evaluation, and cost
+// analysis; single constants keep them from drifting apart.
+internal const val INCLUDES = "includes"
+internal const val HAS_WORD = "hasWord"
+internal const val HAS_GROUP = "hasGroup"
+internal const val MATCHES = "matches"
+
+internal sealed interface ExprNode {
+    val id: Int
+    val type: ValueType
+}
+
+internal class LiteralNode(
+    override val id: Int,
+    val value: Any?,
+    override val type: ValueType,
+) : ExprNode
+
+internal class VariableNode(
+    override val id: Int,
+    val name: String,
+    override val type: ValueType,
+) : ExprNode
+
+internal class BindingNode(
+    override val id: Int,
+    val expression: ExprNode,
+) : ExprNode {
+    override val type: ValueType get() = expression.type
+}
+
+internal class UnaryNode(
+    override val id: Int,
+    val operator: String,
+    val child: ExprNode,
+    override val type: ValueType,
+) : ExprNode
+
+internal class BinaryNode(
+    override val id: Int,
+    val operator: String,
+    val left: ExprNode,
+    val right: ExprNode,
+    override val type: ValueType,
+) : ExprNode
+
+internal class TernaryNode(
+    override val id: Int,
+    val condition: ExprNode,
+    val thenBranch: ExprNode,
+    val elseBranch: ExprNode,
+    override val type: ValueType,
+) : ExprNode
+
+internal class ArrayNode(
+    override val id: Int,
+    val items: List<ExprNode>,
+) : ExprNode {
+    override val type: ValueType = ValueType.LIST
+}
+
+internal class CallNode(
+    override val id: Int,
+    val name: String,
+    val arguments: List<ExprNode>,
+    override val type: ValueType,
+    val matcherPlan: LiteralMatcherPlan? = null,
+    val matcherBindings: List<LiteralMatcherBinding> = emptyList(),
+    val regex: Regex? = null,
+    val groupNeedles: Set<String>? = null,
+) : ExprNode
+
+internal class LiteralMatcherBinding(
+    val segmentIndex: Int,
+    val patternMask: Long,
+) {
+    var matcher: AhoCorasickMatcher? = null
+    var matcherIndex: Int = -1
+}
+
+internal class NodeFactory {
+    private val canonical = HashMap<NodeKey, ExprNode>()
+    private val nodes = mutableListOf<ExprNode>()
+    private val matcherPlans = mutableListOf<LiteralMatcherPlan>()
+    private val matcherPlansByField = mutableMapOf<MatcherFieldKey, LiteralMatcherPlan>()
+    private var matcherCount = 0
+
+    val nodeCount: Int get() = nodes.size
+
+    fun literal(value: Any?): LiteralNode {
+        val key = LiteralKey(value)
+        canonical[key]?.let { return it as LiteralNode }
+        val type = when (value) {
+            null -> ValueType.NULL
+            is Number -> ValueType.NUMBER
+            is Boolean -> ValueType.BOOLEAN
+            is String -> ValueType.STRING
+            is List<*> -> ValueType.LIST
+            else -> ValueType.UNKNOWN
+        }
+        return intern(key) { id -> LiteralNode(id, value, type) }
+    }
+
+    fun variable(name: String, type: ValueType = ValueType.UNKNOWN): VariableNode {
+        val key = VariableKey(name)
+        canonical[key]?.let { return it as VariableNode }
+        return intern(key) { id -> VariableNode(id, name, type) }
+    }
+
+    fun binding(expression: ExprNode): BindingNode {
+        val key = BindingKey(expression.id)
+        canonical[key]?.let { return it as BindingNode }
+        return intern(key) { id -> BindingNode(id, expression) }
+    }
+
+    fun unary(operator: String, child: ExprNode): ExprNode {
+        val type = if (operator == "!") ValueType.BOOLEAN else ValueType.NUMBER
+        if (operator == "!" && child is LiteralNode && child.value is Boolean) {
+            return literal(!child.value)
+        }
+        val key = UnaryKey(operator, child.id)
+        canonical[key]?.let { return it }
+        return intern(key) { id -> UnaryNode(id, operator, child, type) }
+    }
+
+    fun binary(operator: String, left: ExprNode, right: ExprNode): ExprNode {
+        val folded = foldBinary(operator, left, right)
+        if (folded != null) return folded
+
+        val orderedLeft: ExprNode
+        val orderedRight: ExprNode
+        if ((operator == "and" || operator == "or") && left.evaluationCost() > right.evaluationCost()) {
+            orderedLeft = right
+            orderedRight = left
+        } else {
+            orderedLeft = left
+            orderedRight = right
+        }
+        val type = when (operator) {
+            "and", "or", "==", "!=", "<", "<=", ">", ">=", "in" -> ValueType.BOOLEAN
+            "??" -> ValueType.UNKNOWN
+            else -> binaryType(operator, orderedLeft, orderedRight)
+        }
+        val key = BinaryKey(operator, orderedLeft.id, orderedRight.id)
+        canonical[key]?.let { return it }
+        return intern(key) { id -> BinaryNode(id, operator, orderedLeft, orderedRight, type) }
+    }
+
+    fun ternary(condition: ExprNode, thenBranch: ExprNode, elseBranch: ExprNode): ExprNode {
+        if (condition is LiteralNode && condition.value is Boolean) {
+            return if (condition.value) thenBranch else elseBranch
+        }
+        val type = when {
+            thenBranch.type == elseBranch.type -> thenBranch.type
+            thenBranch.type == ValueType.NULL -> elseBranch.type
+            elseBranch.type == ValueType.NULL -> thenBranch.type
+            else -> ValueType.UNKNOWN
+        }
+        val key = TernaryKey(condition.id, thenBranch.id, elseBranch.id)
+        canonical[key]?.let { return it }
+        return intern(key) { id -> TernaryNode(id, condition, thenBranch, elseBranch, type) }
+    }
+
+    fun array(items: List<ExprNode>): ExprNode {
+        val key = ArrayKey(items.map { it.id })
+        canonical[key]?.let { return it }
+        return intern(key) { id -> ArrayNode(id, items) }
+    }
+
+    fun call(name: String, arguments: List<ExprNode>): ExprNode {
+        val type = callType(name)
+        val key = CallKey(name, arguments.map { it.id })
+        canonical[key]?.let { return it }
+
+        var matcherPlan: LiteralMatcherPlan? = null
+        var matcherBindings: List<LiteralMatcherBinding> = emptyList()
+        var regex: Regex? = null
+        var groupNeedles: Set<String>? = null
+        if ((name == INCLUDES || name == HAS_WORD) && arguments.size >= 2) {
+            val resolved = arguments.drop(1).map { needleStrings(it) }
+            if (resolved.all { it != null }) {
+                val needles = resolved.filterNotNull().flatten()
+                val patterns = needles.mapNotNull { needle ->
+                    if (name == HAS_WORD) {
+                        // Index the token-corpus form: punctuation boundaries
+                        // must behave like runtime hasWord. Blank corpora (a
+                        // needle with no word tokens) can never match.
+                        val corpus = Values.wordCorpus(needle).orEmpty()
+                        if (corpus.isEmpty()) null else " $corpus "
+                    } else {
+                        needle
+                    }
+                }
+                val field = arguments.first().literalField()
+                matcherPlan = if (field == null) {
+                    LiteralMatcherPlan().also { matcherPlans += it }
+                } else {
+                    matcherPlansByField.getOrPut(MatcherFieldKey(name, field)) {
+                        LiteralMatcherPlan().also { matcherPlans += it }
+                    }
+                }
+                matcherBindings = matcherPlan.addPatterns(patterns)
+            }
+        } else if (name == HAS_GROUP && arguments.size >= 2) {
+            val resolved = arguments.drop(1).map { needleStrings(it) }
+            if (resolved.all { it != null }) {
+                groupNeedles = resolved.filterNotNull().flatten()
+                    .flatMapTo(HashSet()) { Values.canonicalGroupVariants(it) }
+            }
+        } else if (name == MATCHES) {
+            val pattern = (arguments.getOrNull(1) as? LiteralNode)?.value as? String
+            regex = pattern?.let { compileRegex(it) }
+        }
+
+        val node = intern(key) { id ->
+            CallNode(id, name, arguments, type, matcherPlan, matcherBindings, regex = regex, groupNeedles = groupNeedles)
+        }
+        matcherPlan?.register(node)
+        return node
+    }
+
+    fun finishMatchers() {
+        var matcherIndex = 0
+        matcherPlans.forEach { plan ->
+            val matchers = plan.build()
+            plan.calls.forEach { call ->
+                call.matcherBindings.forEach { binding ->
+                    binding.matcher = matchers[binding.segmentIndex]
+                    binding.matcherIndex = matcherIndex + binding.segmentIndex
+                }
+            }
+            matcherIndex += matchers.size
+        }
+        matcherCount = matcherIndex
+    }
+
+    fun matcherCount(): Int = matcherCount
+
+    internal fun callNodes(): List<CallNode> = nodes.filterIsInstance<CallNode>()
+
+    /**
+     * Compile-time needles of one matcher argument: a string literal, a list
+     * literal, or a let-bound list of string literals. Returns null when the
+     * argument can only be resolved at runtime.
+     */
+    private fun needleStrings(node: ExprNode): List<String>? = when (node) {
+        is LiteralNode -> when (val value = node.value) {
+            is String -> listOf(value)
+            is List<*> -> if (value.all { it is String }) value.filterIsInstance<String>() else null
+            else -> null
+        }
+        is BindingNode -> needleStrings(node.expression)
+        is ArrayNode -> buildList {
+            for (item in node.items) {
+                val resolved = needleStrings(item) ?: return null
+                addAll(resolved)
+            }
+        }
+        is VariableNode,
+        is UnaryNode,
+        is BinaryNode,
+        is TernaryNode,
+        is CallNode,
+        -> null
+    }
+
+    private fun <T : ExprNode> intern(key: NodeKey, create: (Int) -> T): T {
+        val node = create(nodes.size)
+        nodes += node
+        canonical[key] = node
+        return node
+    }
+
+    private fun foldBinary(operator: String, left: ExprNode, right: ExprNode): ExprNode? {
+        if (left !is LiteralNode || right !is LiteralNode) return null
+        val a = left.value
+        val b = right.value
+        return when (operator) {
+            "==" -> literal(Values.valuesEqual(a, b))
+            "!=" -> literal(!Values.valuesEqual(a, b))
+            "and" -> literal(Values.isTruthy(a) && Values.isTruthy(b))
+            "or" -> literal(Values.isTruthy(a) || Values.isTruthy(b))
+            else -> null
+        }
+    }
+
+    private fun binaryType(operator: String, left: ExprNode, right: ExprNode): ValueType = when (operator) {
+        "+" -> if (left.type == ValueType.STRING || right.type == ValueType.STRING) ValueType.STRING else ValueType.NUMBER
+        "-", "*", "/" -> ValueType.NUMBER
+        else -> ValueType.UNKNOWN
+    }
+
+    private fun callType(name: String): ValueType = when (name) {
+        INCLUDES, MATCHES, HAS_WORD, HAS_GROUP -> ValueType.BOOLEAN
+        "min", "max", "abs", "clamp", "exp", "ln", "sigmoid" -> ValueType.NUMBER
+        "norm" -> ValueType.STRING
+        "coalesce" -> ValueType.UNKNOWN
+        else -> ValueType.UNKNOWN
+    }
+
+    private sealed interface NodeKey
+
+    private data class LiteralKey(val value: Any?) : NodeKey
+    private data class VariableKey(val name: String) : NodeKey
+    private data class BindingKey(val expressionId: Int) : NodeKey
+    private data class UnaryKey(val operator: String, val childId: Int) : NodeKey
+    private data class BinaryKey(val operator: String, val leftId: Int, val rightId: Int) : NodeKey
+    private data class TernaryKey(val conditionId: Int, val thenId: Int, val elseId: Int) : NodeKey
+    private data class ArrayKey(val itemIds: List<Int>) : NodeKey
+    private data class CallKey(val name: String, val argumentIds: List<Int>) : NodeKey
+}
+
+internal class LiteralMatcherPlan {
+    private val segments = mutableListOf<LiteralMatcherSegment>()
+    private val patternSegments = mutableMapOf<String, Int>()
+    private val patternMasks = mutableMapOf<String, Long>()
+    val calls = mutableListOf<CallNode>()
+
+    fun addPatterns(values: List<String>): List<LiteralMatcherBinding> {
+        val bindings = linkedMapOf<Int, Long>()
+        values.forEach { value ->
+            val segmentIndex = segmentIndexFor(value)
+            val mask = patternMasks.getValue(value)
+            bindings[segmentIndex] = (bindings[segmentIndex] ?: 0L) or mask
+        }
+        return bindings.map { (segmentIndex, mask) -> LiteralMatcherBinding(segmentIndex, mask) }
+    }
+
+    private fun segmentIndexFor(value: String): Int {
+        patternSegments[value]?.let { return it }
+        val segment = segments.lastOrNull()?.takeIf { it.size < Long.SIZE_BITS }
+            ?: LiteralMatcherSegment().also { segments += it }
+        val mask = segment.add(value)
+        val index = segments.lastIndex
+        patternSegments[value] = index
+        patternMasks[value] = mask
+        return index
+    }
+
+    fun register(call: CallNode) {
+        calls += call
+    }
+
+    fun build(): List<AhoCorasickMatcher> = segments.map { AhoCorasickMatcher(it.patterns) }
+}
+
+private class LiteralMatcherSegment {
+    val patterns = mutableListOf<String>()
+    val size: Int get() = patterns.size
+
+    fun add(pattern: String): Long {
+        val index = patterns.size
+        patterns += pattern
+        return 1L shl index
+    }
+}
+
+private data class MatcherFieldKey(val function: String, val field: String)
+
+internal fun ExprNode.literalField(): String? = when (this) {
+    is VariableNode -> name
+    is BindingNode -> expression.literalField()
+    is LiteralNode,
+    is UnaryNode,
+    is BinaryNode,
+    is TernaryNode,
+    is ArrayNode,
+    is CallNode,
+    -> null
+}
+
+// Nodes are hash-consed, so identity is canonical; WeakHashMap keeps finished
+// programs collectable when only the CompiledRulesCache holds them.
+private val evaluationCostCache = Collections.synchronizedMap(WeakHashMap<ExprNode, Int>())
+
+internal fun ExprNode.evaluationCost(): Int {
+    evaluationCostCache[this]?.let { return it }
+    val cost = when (this) {
+        is BinaryNode -> when (operator) {
+            "==", "!=", "<", "<=", ">", ">=", "in" -> 0
+            "and", "or" -> maxOf(left.evaluationCost(), right.evaluationCost())
+            else -> 0
+        }
+        is CallNode -> when (name) {
+            INCLUDES, HAS_WORD -> 1
+            HAS_GROUP -> 2
+            MATCHES -> 2
+            else -> 0
+        }
+        is UnaryNode -> child.evaluationCost()
+        is BindingNode -> expression.evaluationCost()
+        is LiteralNode,
+        is VariableNode,
+        is TernaryNode,
+        is ArrayNode,
+        -> 0
+    }
+    evaluationCostCache[this] = cost
+    return cost
+}
+
+internal enum class ScoreRuleKind {
+    EXACT,
+    FIXED,
+    TIER,
+    VETO,
+}
+
+internal class ScoreRule(
+    val expression: ExprNode,
+    val weight: Double?,
+    val kind: ScoreRuleKind = if (weight == null) ScoreRuleKind.EXACT else ScoreRuleKind.FIXED,
+    val id: String? = null,
+    val description: String? = null,
+    // The condition before when-gates/allow suppression were compiled in; explain()
+    // uses it to tell "condition failed" apart from "condition held but was suppressed".
+    val rawExpression: ExprNode = expression,
+)
+
+internal class HideRule(
+    val expression: ExprNode,
+    val id: String? = null,
+    val description: String? = null,
+    val rawExpression: ExprNode = expression,
+)
+
+internal class CandidateRule(
+    val expression: ExprNode,
+    val id: String? = null,
+    val description: String? = null,
+    val rawExpression: ExprNode = expression,
+)
+
+internal class LabelRule(
+    val label: String,
+    val expression: ExprNode,
+    val rawExpression: ExprNode = expression,
+)
+
+private const val MATCHER_CACHE_ENTRIES = 64
+
+internal class Program(
+    val factory: NodeFactory,
+    val bindings: List<BindingNode>,
+    val scoreRules: List<ScoreRule>,
+    val hideRules: List<HideRule>,
+    val candidateRules: List<CandidateRule>,
+    val labelRules: List<LabelRule> = emptyList(),
+    val variables: Set<String>,
+    val variableSlots: Map<String, Int>,
+) {
+    val nodeCount: Int get() = factory.nodeCount
+    val matcherCount: Int get() = factory.matcherCount()
+    val variableNames: Array<String> = variableSlots.entries
+        .sortedBy { it.value }
+        .map { it.key }
+        .toTypedArray()
+}
+
+/** A dense, reusable binding frame for one compiled rule set. */
+public class EvaluationFrame internal constructor(
+    private val slots: Map<String, Int>,
+    private val variableNames: Array<String>,
+    nodeCount: Int,
+    matcherCount: Int,
+) {
+    private val numeric = DoubleArray(slots.size) { Double.NaN }
+    private val booleans = BooleanArray(slots.size)
+    private val objects = arrayOfNulls<Any?>(slots.size)
+    private val presence = ByteArray(slots.size)
+    private val nodeValues = arrayOfNulls<Any?>(nodeCount)
+    private val nodeStates = IntArray(nodeCount)
+    private val matcherValues = Array(matcherCount) {
+        object : LinkedHashMap<String, Long>(MATCHER_CACHE_ENTRIES, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean = size > MATCHER_CACHE_ENTRIES
+        }
+    }
+    private var generation = 1
+
+    /** Sets or replaces a variable in this frame. */
+    public fun set(name: String, value: Any?) {
+        val slot = slots[name] ?: throw IllegalArgumentException("Unknown variable '$name'")
+        invalidate()
+        when (value) {
+            null -> {
+                presence[slot] = PRESENCE_NUMERIC
+                numeric[slot] = Double.NaN
+                booleans[slot] = false
+                objects[slot] = null
+            }
+            is Boolean -> {
+                presence[slot] = PRESENCE_BOOLEAN
+                booleans[slot] = value
+                numeric[slot] = Double.NaN
+                objects[slot] = null
+            }
+            is Number -> {
+                presence[slot] = PRESENCE_NUMERIC
+                numeric[slot] = value.toDouble()
+                booleans[slot] = false
+                objects[slot] = null
+            }
+            else -> {
+                presence[slot] = PRESENCE_OBJECT
+                objects[slot] = value
+                numeric[slot] = Double.NaN
+                booleans[slot] = false
+            }
+        }
+    }
+
+    /** Clears all values and expression results while retaining allocated storage. */
+    public fun clear() {
+        invalidate()
+        presence.fill(0)
+        numeric.fill(Double.NaN)
+        booleans.fill(false)
+        objects.fill(null)
+    }
+
+    internal fun value(slot: Int): Any? = when (presence[slot]) {
+        PRESENCE_NUMERIC -> numeric[slot].takeUnless { it.isNaN() }
+        PRESENCE_BOOLEAN -> booleans[slot]
+        PRESENCE_OBJECT -> objects[slot]
+        else -> throw SelExprException("No value provided for variable '${variableNames[slot]}'")
+    }
+
+    internal fun numericValue(slot: Int): Double? {
+        if (presence[slot] != PRESENCE_NUMERIC) return null
+        return numeric[slot].takeUnless { it.isNaN() }
+    }
+
+    internal fun boundValue(slot: Int): Any? = if (presence[slot] == 0.toByte()) null else value(slot)
+
+    internal fun isPresent(slot: Int): Boolean = presence[slot] != 0.toByte()
+
+    internal fun memoized(nodeId: Int): Any? {
+        if (nodeStates[nodeId] != generation) return null
+        return nodeValues[nodeId]
+    }
+
+    internal fun hasMemoized(nodeId: Int): Boolean = nodeStates[nodeId] == generation
+
+    internal fun memoize(nodeId: Int, value: Any?) {
+        nodeValues[nodeId] = value
+        nodeStates[nodeId] = generation
+    }
+
+    private fun invalidate() {
+        generation++
+        if (generation == Int.MAX_VALUE) {
+            generation = 1
+            nodeStates.fill(0)
+        }
+    }
+
+    internal fun matcherMask(matcherIndex: Int, text: String, matcher: AhoCorasickMatcher): Long {
+        val cache = matcherValues[matcherIndex]
+        val key = text.lowercase(Locale.ROOT)
+        return cache.getOrPut(key) { matcher.matchLowercase(key) }
+    }
+
+    private companion object {
+        const val PRESENCE_NUMERIC = 1.toByte()
+        const val PRESENCE_BOOLEAN = 2.toByte()
+        const val PRESENCE_OBJECT = 3.toByte()
+    }
+}
+
+/** Result of evaluating a complete rule set. */
+public data class EvaluationResult(
+    val score: Double,
+    val hides: Boolean,
+)
+
+/** Compiled rules. */
+public class Rules internal constructor(internal val program: Program) {
+    /** Host variables referenced by the rules. */
+    public val variables: Set<String> get() = program.variables
+
+    /** Host variables referenced by candidate rules. */
+    public val candidateVariables: Set<String>
+        get() = program.candidateRules.flatMapTo(mutableSetOf()) { it.expression.hostVariables }
+
+    /** Creates a reusable frame with dense slots for the referenced variables. */
+    public fun newFrame(): EvaluationFrame = EvaluationFrame(
+        slots = program.variableSlots,
+        variableNames = program.variableNames,
+        nodeCount = program.nodeCount,
+        matcherCount = program.matcherCount,
+    )
+
+    /** Scores an item from a map of bindings. */
+    public fun score(bindings: Map<String, Any?>): Double {
+        val frame = newFrame()
+        program.variableSlots.forEach { (name, _) ->
+            if (bindings.containsKey(name)) frame.set(name, bindings[name])
+        }
+        return score(frame)
+    }
+
+    /** Scores an item from a reusable [frame]. */
+    public fun score(frame: EvaluationFrame): Double {
+        var total = 0.0
+        var highestTier: Double? = null
+        for (rule in program.scoreRules) {
+            val result = evaluate(rule.expression, frame)
+            when (rule.kind) {
+                ScoreRuleKind.EXACT -> {
+                    val value = (result as? Number)?.toDouble()
+                        ?: if (result == null) 0.0 else throw SelExprException("Expected a numeric score")
+                    // Host data can carry NaN; it would poison the sum, so it contributes nothing.
+                    total += if (value.isNaN()) 0.0 else value
+                }
+                ScoreRuleKind.FIXED -> {
+                    if (Values.isTruthy(result)) total += rule.weight!!
+                }
+                ScoreRuleKind.TIER -> {
+                    if (Values.isTruthy(result)) {
+                        val weight = rule.weight!!
+                        highestTier = maxOf(highestTier ?: weight, weight)
+                    }
+                }
+                ScoreRuleKind.VETO -> {
+                    if (Values.isTruthy(result)) total += rule.weight!!
+                }
+            }
+        }
+        val finalScore = total + (highestTier ?: 0.0)
+        // Opposite infinities across rules cancel to NaN; keep scores orderable.
+        return if (finalScore.isNaN()) 0.0 else finalScore
+    }
+
+    /** Evaluates the complete rule set from a map of bindings. */
+    public fun eval(bindings: Map<String, Any?>): EvaluationResult {
+        val frame = newFrame()
+        program.variableSlots.forEach { (name, _) ->
+            if (bindings.containsKey(name)) frame.set(name, bindings[name])
+        }
+        return eval(frame)
+    }
+
+    /** Evaluates the complete rule set from a reusable [frame]. */
+    public fun eval(frame: EvaluationFrame): EvaluationResult = EvaluationResult(
+        score = score(frame),
+        hides = hides(frame),
+    )
+
+    /** True when any hide rule matches the bindings. */
+    public fun hides(bindings: Map<String, Any?>): Boolean {
+        val frame = newFrame()
+        program.variableSlots.forEach { (name, _) ->
+            if (bindings.containsKey(name)) frame.set(name, bindings[name])
+        }
+        return hides(frame)
+    }
+
+    /** True when any hide rule matches the frame. */
+    public fun hides(frame: EvaluationFrame): Boolean = program.hideRules.any { Values.isTruthy(evaluate(it.expression, frame)) }
+
+    /** True when all candidate rules match the bindings. */
+    public fun candidates(bindings: Map<String, Any?>): Boolean {
+        val frame = newFrame()
+        program.variableSlots.forEach { (name, _) ->
+            if (bindings.containsKey(name)) frame.set(name, bindings[name])
+        }
+        return candidates(frame)
+    }
+
+    /** True when all candidate rules match the frame. */
+    public fun candidates(frame: EvaluationFrame): Boolean = program.candidateRules.all { Values.isTruthy(evaluate(it.expression, frame)) }
+
+    /** Labels declared by label rules, in declaration order. */
+    public val labels: List<String> get() = program.labelRules.map { it.label }
+
+    /** Labels whose rules match the bindings, in declaration order. */
+    public fun matchedLabels(bindings: Map<String, Any?>): List<String> {
+        val frame = newFrame()
+        program.variableSlots.forEach { (name, _) ->
+            if (bindings.containsKey(name)) frame.set(name, bindings[name])
+        }
+        return matchedLabels(frame)
+    }
+
+    /** Labels whose rules match the frame, in declaration order. */
+    public fun matchedLabels(frame: EvaluationFrame): List<String> = program.labelRules
+        .filter { Values.isTruthy(evaluate(it.expression, frame)) }
+        .map { it.label }
+
+    /** Explains the complete rule set outcome from a map of bindings. */
+    public fun explain(bindings: Map<String, Any?>): Explanation {
+        val frame = newFrame()
+        program.variableSlots.forEach { (name, _) ->
+            if (bindings.containsKey(name)) frame.set(name, bindings[name])
+        }
+        return explain(frame)
+    }
+
+    /**
+     * Explains the complete rule set outcome from a reusable [frame]: the final
+     * score/hide/candidate/label results, the winning tier, every rule's
+     * outcome (with id, description and weight) and its score contribution.
+     * Debugging aid — the hot-path score()/hides() calls stay allocation-free.
+     */
+    public fun explain(frame: EvaluationFrame): Explanation {
+        val traces = mutableListOf<RuleTrace>()
+        var total = 0.0
+        var winnerIndex = -1
+        var winnerWeight = Double.NEGATIVE_INFINITY
+        var winnerId: String? = null
+        var winnerDescription: String? = null
+        var hidden = false
+        var candidate = true
+        val matched = mutableListOf<String>()
+
+        fun scoreValue(node: ExprNode): Double = when (val result = evaluate(node, frame)) {
+            null -> 0.0
+            is Number -> result.toDouble()
+            else -> throw SelExprException("Expected a numeric score")
+        }
+
+        for (rule in program.scoreRules) {
+            val rawHeld = when (rule.kind) {
+                ScoreRuleKind.EXACT -> scoreValue(rule.rawExpression).let { !it.isNaN() && it != 0.0 }
+                ScoreRuleKind.FIXED,
+                ScoreRuleKind.TIER,
+                ScoreRuleKind.VETO,
+                -> Values.isTruthy(evaluate(rule.rawExpression, frame))
+            }
+            val fired = Values.isTruthy(evaluate(rule.expression, frame))
+            val suppressed = rawHeld && !fired
+            when (rule.kind) {
+                ScoreRuleKind.EXACT -> {
+                    val contribution = scoreValue(rule.expression).let { if (it.isNaN()) 0.0 else it }
+                    total += contribution
+                    traces += RuleTrace(rule.id, rule.description, RuleKind.SCORE, null, null, contribution, contribution != 0.0, suppressed)
+                }
+                ScoreRuleKind.FIXED -> {
+                    val contribution = if (fired) rule.weight!! else 0.0
+                    total += contribution
+                    traces += RuleTrace(rule.id, rule.description, RuleKind.FIXED, null, rule.weight, contribution, fired, suppressed)
+                }
+                ScoreRuleKind.TIER -> {
+                    // Strict > keeps the earliest declared tier on weight ties, matching score().
+                    val isWinner = fired && rule.weight!! > winnerWeight
+                    if (isWinner) {
+                        winnerWeight = rule.weight
+                        winnerIndex = traces.size
+                        winnerId = rule.id
+                        winnerDescription = rule.description
+                    }
+                    traces += RuleTrace(rule.id, rule.description, RuleKind.TIER, null, rule.weight, if (isWinner) rule.weight else 0.0, fired, suppressed)
+                }
+                ScoreRuleKind.VETO -> {
+                    val contribution = if (fired) rule.weight!! else 0.0
+                    total += contribution
+                    traces += RuleTrace(rule.id, rule.description, RuleKind.VETO, null, rule.weight, contribution, fired, suppressed)
+                }
+            }
+        }
+        // A later, heavier tier displaces an earlier provisional winner.
+        for (index in traces.indices) {
+            val trace = traces[index]
+            if (trace.kind == RuleKind.TIER && index != winnerIndex) {
+                traces[index] = trace.copy(contribution = 0.0)
+            }
+        }
+        if (winnerIndex >= 0) total += winnerWeight
+
+        for (rule in program.hideRules) {
+            val rawHeld = Values.isTruthy(evaluate(rule.rawExpression, frame))
+            val fired = Values.isTruthy(evaluate(rule.expression, frame))
+            if (fired) hidden = true
+            traces += RuleTrace(rule.id, rule.description, RuleKind.HIDE, null, null, null, fired, rawHeld && !fired)
+        }
+        for (rule in program.candidateRules) {
+            val rawHeld = Values.isTruthy(evaluate(rule.rawExpression, frame))
+            val passed = Values.isTruthy(evaluate(rule.expression, frame))
+            if (!passed) candidate = false
+            traces += RuleTrace(rule.id, rule.description, RuleKind.CANDIDATE, null, null, null, passed, rawHeld && !passed)
+        }
+        for (rule in program.labelRules) {
+            val rawHeld = Values.isTruthy(evaluate(rule.rawExpression, frame))
+            val fired = Values.isTruthy(evaluate(rule.expression, frame))
+            if (fired) matched += rule.label
+            traces += RuleTrace(null, null, RuleKind.LABEL, rule.label, null, null, fired, rawHeld && !fired)
+        }
+
+        // Opposite infinities across rules cancel to NaN; keep scores orderable.
+        val score = if (total.isNaN()) 0.0 else total
+        return Explanation(
+            score = score,
+            hidden = hidden,
+            candidate = candidate,
+            labels = matched,
+            winningTier = if (winnerIndex >= 0) TierTrace(winnerId, winnerDescription, winnerWeight) else null,
+            rules = traces,
+        )
+    }
+
+    /** True when any score expression references [variable]. */
+    public fun scoreDependsOn(variable: String): Boolean = program.scoreRules.any { variable in it.expression.hostVariables }
+
+    /** True when any hide expression references [variable]. */
+    public fun hideDependsOn(variable: String): Boolean = program.hideRules.any { variable in it.expression.hostVariables }
+
+    /** True when any label expression references [variable]. */
+    public fun labelDependsOn(variable: String): Boolean = program.labelRules.any { variable in it.expression.hostVariables }
+
+    /** Partially evaluates constants and folds branches that become constant. */
+    public fun specialize(constants: Map<String, Any?>): Rules {
+        val factory = NodeFactory()
+        val bindingMap = HashMap<Int, BindingNode>()
+        val specializer = Specializer(factory, constants, bindingMap)
+        val bindings = program.bindings.map { old ->
+            val expression = specializer.specialize(old.expression)
+            factory.binding(expression).also { bindingMap[old.id] = it }
+        }
+        val scoreRules = program.scoreRules.map { old ->
+            val expression = specializer.specialize(old.expression)
+            val raw = if (old.rawExpression === old.expression) expression else specializer.specialize(old.rawExpression)
+            ScoreRule(expression, old.weight, old.kind, old.id, old.description, raw)
+        }
+        val hideRules = program.hideRules.map { old ->
+            val expression = specializer.specialize(old.expression)
+            val raw = if (old.rawExpression === old.expression) expression else specializer.specialize(old.rawExpression)
+            HideRule(expression, old.id, old.description, raw)
+        }
+        val candidateRules = program.candidateRules.map { old ->
+            val expression = specializer.specialize(old.expression)
+            val raw = if (old.rawExpression === old.expression) expression else specializer.specialize(old.rawExpression)
+            CandidateRule(expression, old.id, old.description, raw)
+        }
+        val labelRules = program.labelRules.map { old ->
+            val expression = specializer.specialize(old.expression)
+            val raw = if (old.rawExpression === old.expression) expression else specializer.specialize(old.rawExpression)
+            LabelRule(old.label, expression, raw)
+        }
+        val variables = buildSet {
+            scoreRules.forEach { addAll(it.expression.hostVariables) }
+            hideRules.forEach { addAll(it.expression.hostVariables) }
+            candidateRules.forEach { addAll(it.expression.hostVariables) }
+            labelRules.forEach { addAll(it.expression.hostVariables) }
+        }
+        val slots = variables.sorted().withIndex().associate { (index, name) -> name to index }
+        factory.finishMatchers()
+        return Rules(Program(factory, bindings, scoreRules, hideRules, candidateRules, labelRules, variables, slots))
+    }
+
+    private fun evaluate(node: ExprNode, frame: EvaluationFrame): Any? {
+        if (frame.hasMemoized(node.id)) return frame.memoized(node.id)
+        val result = when (node) {
+            is LiteralNode -> node.value
+            is VariableNode -> frame.value(program.variableSlots[node.name]!!)
+            is BindingNode -> evaluate(node.expression, frame)
+            is UnaryNode -> when (node.operator) {
+                "!" -> !Values.isTruthy(evaluate(node.child, frame))
+                "-" -> -Values.asNumber(evaluate(node.child, frame))
+                else -> throw SelExprException("Unknown unary operator '${node.operator}'")
+            }
+            is BinaryNode -> evaluateBinary(node, frame)
+            is TernaryNode -> if (Values.isTruthy(evaluate(node.condition, frame))) {
+                evaluate(node.thenBranch, frame)
+            } else {
+                evaluate(node.elseBranch, frame)
+            }
+            is ArrayNode -> node.items.map { evaluate(it, frame) }
+            is CallNode -> evaluateCall(node, frame)
+        }
+        frame.memoize(node.id, result)
+        return result
+    }
+
+    private fun evaluateBinary(node: BinaryNode, frame: EvaluationFrame): Any? = when (node.operator) {
+        "and" -> Values.isTruthy(evaluate(node.left, frame)) && Values.isTruthy(evaluate(node.right, frame))
+        "or" -> Values.isTruthy(evaluate(node.left, frame)) || Values.isTruthy(evaluate(node.right, frame))
+        "??" -> {
+            val left = evaluate(node.left, frame)
+            val leftMissing = when (left) {
+                null -> true
+                is Number -> left.toDouble().isNaN()
+                else -> false
+            }
+            if (leftMissing) evaluate(node.right, frame) else left
+        }
+        else -> {
+            val left = evaluate(node.left, frame)
+            val right = evaluate(node.right, frame)
+            when (node.operator) {
+                "==" -> Values.valuesEqual(left, right)
+                "!=" -> !Values.valuesEqual(left, right)
+                "<", "<=", ">", ">=" -> when (val comparison = Values.compareOrdered(left, right)) {
+                    // A null/NaN operand has no order; the comparison is simply false.
+                    null -> false
+                    else -> when (node.operator) {
+                        "<" -> comparison < 0
+                        "<=" -> comparison <= 0
+                        ">" -> comparison > 0
+                        else -> comparison >= 0
+                    }
+                }
+                "in" -> Values.contains(right, left)
+                "+" -> if (left is String || right is String) {
+                    // append(Any?) renders null as "null", matching the old
+                    // string-concatenation behaviour of this operator.
+                    buildString {
+                        append(left)
+                        append(right)
+                    }
+                } else {
+                    Values.asNumber(left) + Values.asNumber(right)
+                }
+                "-" -> Values.asNumber(left) - Values.asNumber(right)
+                "*" -> Values.asNumber(left) * Values.asNumber(right)
+                "/" -> {
+                    val divisor = Values.asNumber(right)
+                    if (divisor == 0.0) 0.0 else Values.asNumber(left) / divisor
+                }
+                else -> throw SelExprException("Unknown binary operator '${node.operator}'")
+            }
+        }
+    }
+
+    private fun evaluateCall(node: CallNode, frame: EvaluationFrame): Any? {
+        if (node.name == "coalesce") {
+            for (argument in node.arguments) {
+                val value = evaluate(argument, frame)
+                if (value != null && !(value is Number && value.toDouble().isNaN())) return value
+            }
+            return null
+        }
+
+        val arguments = node.arguments.map { evaluate(it, frame) }
+        return evaluateTextCall(node, arguments, frame)
+    }
+}
+
+/**
+ * Evaluates a string-predicate call node, reusing the compiled Aho-Corasick
+ * matchers and precompiled regex instead of per-call needle scans/regex compiles.
+ * Shared with the bounds analyzer, which evaluates known-argument calls directly.
+ */
+internal fun evaluateTextCall(node: CallNode, arguments: List<Any?>, frame: EvaluationFrame): Any? = when (node.name) {
+    INCLUDES -> if (node.matcherBindings.isEmpty()) {
+        Values.call(INCLUDES, arguments)
+    } else {
+        val haystack = arguments.firstOrNull() ?: return false
+        literalIncludes(haystack, arguments.drop(1), node, frame)
+    }
+    HAS_WORD -> if (node.matcherBindings.isEmpty()) {
+        Values.call(HAS_WORD, arguments)
+    } else {
+        val haystack = arguments.firstOrNull() ?: return false
+        literalHasWord(haystack, arguments.drop(1), node, frame)
+    }
+    HAS_GROUP -> {
+        val needles = node.groupNeedles
+        if (needles != null) {
+            val haystack = arguments.getOrNull(0) as? String ?: return false
+            Values.hasGroupMatches(haystack, needles)
+        } else {
+            Values.call(HAS_GROUP, arguments)
+        }
+    }
+    MATCHES -> {
+        val regex = node.regex
+        if (regex != null) {
+            val value = arguments.getOrNull(0) as? String ?: return false
+            regex.containsMatchIn(value)
+        } else {
+            Values.call(MATCHES, arguments)
+        }
+    }
+    else -> Values.call(node.name, arguments)
+}
+
+internal fun literalIncludes(haystack: Any?, needles: List<Any?>, node: CallNode, frame: EvaluationFrame): Boolean = when (haystack) {
+    is String -> containsText(haystack, needles, node, frame)
+    is List<*> -> haystack.any { item -> item is String && containsText(item, needles, node, frame) }
+    else -> false
+}
+
+internal fun containsText(text: String, needles: List<Any?>, node: CallNode, frame: EvaluationFrame): Boolean {
+    for (binding in node.matcherBindings) {
+        val matcher = binding.matcher ?: continue
+        val mask = frame.matcherMask(binding.matcherIndex, text, matcher)
+        if (mask and binding.patternMask != 0L) return true
+    }
+    return needles.any { it is String && text.contains(it, ignoreCase = true) }
+}
+
+internal fun literalHasWord(haystack: Any?, needles: List<Any?>, node: CallNode, frame: EvaluationFrame): Boolean {
+    val text = haystack as? String ?: return false
+    // The indexed corpus form carries the same token boundaries as runtime
+    // hasWord, so punctuation like `[Asura]` or `Asura/Flame` still matches.
+    val padded = " ${Values.wordCorpus(text).orEmpty()} "
+    for (binding in node.matcherBindings) {
+        val matcher = binding.matcher ?: continue
+        val mask = frame.matcherMask(binding.matcherIndex, padded, matcher)
+        if (mask and binding.patternMask != 0L) return true
+    }
+    return needles.any { Values.hasWord(text, it as? String ?: "") }
+}
+
+private class Specializer(
+    private val factory: NodeFactory,
+    private val constants: Map<String, Any?>,
+    private val bindingMap: HashMap<Int, BindingNode>,
+) {
+    fun specialize(node: ExprNode): ExprNode = when (node) {
+        is LiteralNode -> factory.literal(node.value)
+        is VariableNode -> if (constants.containsKey(node.name)) {
+            factory.literal(constants[node.name])
+        } else {
+            factory.variable(node.name)
+        }
+        is BindingNode -> bindingMap[node.id] ?: throw IllegalStateException("Unresolved let binding")
+        is UnaryNode -> factory.unary(node.operator, specialize(node.child))
+        is BinaryNode -> factory.binary(node.operator, specialize(node.left), specialize(node.right))
+        is TernaryNode -> factory.ternary(specialize(node.condition), specialize(node.thenBranch), specialize(node.elseBranch))
+        is ArrayNode -> factory.array(node.items.map(::specialize))
+        is CallNode -> factory.call(node.name, node.arguments.map(::specialize))
+    }
+}
+
+// Nodes are hash-consed per Program, so a memo keyed by identity turns the
+// fan-out let DAG into a linear walk; without it, each query re-derives the
+// referenced bindings' subtrees (exponential on chained fan-out rules).
+private val hostVariableCache = Collections.synchronizedMap(
+    WeakHashMap<ExprNode, Set<String>>(),
+)
+
+internal val ExprNode.hostVariables: Set<String>
+    get() = hostVariableCache[this] ?: computeHostVariables().also { hostVariableCache[this] = it }
+
+private fun ExprNode.computeHostVariables(): Set<String> = when (this) {
+    is LiteralNode -> emptySet()
+    is VariableNode -> setOf(name)
+    is BindingNode -> expression.hostVariables
+    is UnaryNode -> child.hostVariables
+    is BinaryNode -> left.hostVariables + right.hostVariables
+    is TernaryNode -> condition.hostVariables + thenBranch.hostVariables + elseBranch.hostVariables
+    is ArrayNode -> items.flatMapTo(mutableSetOf()) { it.hostVariables }
+    is CallNode -> arguments.flatMapTo(mutableSetOf()) { it.hostVariables }
+}

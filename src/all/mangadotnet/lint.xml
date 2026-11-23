@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lint>
+    <!-- Dependency-version advisories: versions are managed centrally in the
+         version catalog and bumped deliberately; lint's database lags behind. -->
+    <issue id="GradleDependency" severity="ignore" />
+    <issue id="AndroidGradlePluginVersion" severity="ignore" />
+    <issue id="NewerVersionAvailable" severity="ignore" />
+    <issue id="OldTargetApi" severity="ignore" />
+    <!-- Lint's custom-check API drifts between AGP versions; upstream lint rules
+         may report themselves obsolete through no fault of this module. -->
+    <issue id="ObsoleteLintCustomCheck" severity="ignore" />
+    <!-- Extension deep links are optional web->app conveniences pointing at sites
+         the extension does not own; App Link verification (assetlinks.json) is not
+         possible here, so the intent filters deliberately omit autoVerify. -->
+    <issue id="AppLinkWarning" severity="ignore" />
+    <!-- The generated extension manifest sets allowBackup="false", so there is
+         nothing for dataExtractionRules to configure; the manifest itself is
+         produced by the shared build-logic plugin and must not be edited here. -->
+    <issue id="DataExtractionRules" severity="ignore" />
+    <!-- KeiNullDefault wants `= null` dropped from nullable DTO fields. That is not
+         uniformly possible here: @Transient constructor params require defaults by
+         kotlinx.serialization, ChapterDto is also built in code (withAlts) where the
+         rule's own message allows defaults, and class-body properties cannot drop
+         their initializer. Defaults are intentional. -->
+    <issue id="KeiNullDefault" severity="ignore" />
+    <!-- The launcher icon is an upstream binary asset; WebP conversion is cosmetic. -->
+    <issue id="ConvertToWebp" severity="ignore" />
+    <!-- Same binary asset as above: the shipped icon has square corners. Regenerating
+         it is an upstream branding decision (Icon Generator), not a code fix. -->
+    <issue id="KeiIconShape" severity="ignore" />
+</lint>

@@ -7,6 +7,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import java.util.Locale
 import kotlin.math.max
 import kotlin.math.min
 
@@ -38,6 +39,7 @@ class LatestItemDto(val series: SeriesDto)
 class SeriesDto(
     val id: Long,
     val hid: String,
+    private val slug: String? = null,
     private val title: String,
     private val cover: String? = null,
     private val type: String? = null,
@@ -60,6 +62,17 @@ class SeriesDto(
     private val editions: List<EditionDto> = emptyList(),
 ) {
     val isEnglishOriginal get() = originalLanguage == "en"
+
+    // Values exposed to user scoring rules in the extension's settings
+    fun scoringContext(showSpoilerTags: Boolean): Map<String, Any?> = mapOf<String, Any?>(
+        "title" to title,
+        "seriesSlug" to slug,
+        "genres" to if (showSpoilerTags) tags else tags - spoilerTags.toSet(),
+        "type" to type,
+        "year" to year,
+        "status" to status,
+        "originalLanguage" to originalLanguage,
+    )
 
     fun toSManga(baseUrl: String, showSpoilerTags: Boolean) = SManga.create().apply {
         url = "/title/$hid"
@@ -220,8 +233,16 @@ class ChapterDto(
 
     val chapterKey get() = n ?: parentId ?: id
 
+    val groupName get() = group?.name
+    val groupSlug get() = group?.slug
+    val chapterLabel get() = label
+    val sourceCode get() = src
+    val pageCount get() = pages
+    val pixelWidth get() = w
+    val uploadedAt get() = at
+
     fun row(byVolume: Boolean, byGroup: Boolean = true) = listOf(
-        (numericVolume ?: vol?.trim()?.lowercase().orEmpty()).takeIf { byVolume },
+        (numericVolume ?: vol?.trim()?.lowercase(Locale.ROOT).orEmpty()).takeIf { byVolume },
         chapterKey,
         (group?.slug ?: group?.name).takeIf { byGroup },
     )
@@ -247,18 +268,19 @@ class ChapterDto(
     // The site's version picker shows these as one option
     fun isCopyOf(other: ChapterDto) = group?.name != null && group.name == other.group?.name && partial == other.partial &&
         pages == other.pages && w == other.w && f == other.f &&
-        (mb == null || other.mb == null || max(mb, other.mb) <= 1.15 * min(mb, other.mb))
+        (mb == null || other.mb == null || max(mb, other.mb) <= 1.6 * min(mb, other.mb))
 
     fun isFromSource(key: String) = key.equals(src, ignoreCase = true)
 
     fun isFromGroup(name: String) = name.equals(group?.name, ignoreCase = true) || name.equals(group?.slug, ignoreCase = true)
 
-    fun toSChapter(mangaUrl: String, withSourceCode: Boolean, nameFormat: String) = SChapter.create().apply {
+    fun toSChapter(mangaUrl: String, withSourceCode: Boolean, nameFormat: String, labelSuffix: String = "") = SChapter.create().apply {
         url = "$mangaUrl/$id"
         // The site shows the volume as a badge next to the label. Unnumbered chapters keep the label, or the app reads the volume as their number
         val volume = vol?.trim()?.takeIf { n != null && it.isNotEmpty() && nameFormat != NAME_LABEL && !VOLUME_REGEX.containsMatchIn(label) }?.let { "Vol.$it" }
         val number = n?.toString()?.removeSuffix(".0")?.takeIf { nameFormat == NAME_VOLUME_NUMBER && NUMBER_REGEX.findAll(label).none { match -> match.value == it } }?.let { "Ch.$it" }
-        name = listOfNotNull(volume, number, label).joinToString(" ")
+        val baseName = listOfNotNull(volume, number, label).joinToString(" ")
+        name = if (labelSuffix.isEmpty()) baseName else "$baseName $labelSuffix"
         // The site's own chapter number; names can count per season or per arc, or have none
         n?.let { chapter_number = it.toFloat() }
         date_upload = at ?: 0L

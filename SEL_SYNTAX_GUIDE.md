@@ -1,0 +1,244 @@
+# SelExpr Syntax Guide
+
+**Companion to:** [CHAPTER_POLICY_SPEC.md](CHAPTER_POLICY_SPEC.md) — the full
+design specification (engine internals, policy framework, extension
+integrations, testing strategy, repo conventions). This file is the
+self-contained language reference for rule programs evaluated by
+`lib/selexpr` (`SelExpr.compile(source, variables)`).
+
+Edited in lockstep with the engine; run the suites
+(`./gradlew :lib:selexpr:test`) after any behavioral change.
+
+---
+
+## 1. The rule program
+
+One **rule program** is a multi-line string. Statements are split on newlines,
+but a statement may span several lines as long as its `()` and `[]` stay
+balanced (quoted strings are skipped while balancing; trailing commas in array
+literals and call arguments are allowed). Blank lines and comment-only lines
+are ignored; `//` line comments and `/* ... */` block comments are stripped
+first, strings protected, newlines preserved so line numbers in errors stay
+correct (errors point at the **statement's first line**).
+
+### 1. Line kinds
+
+```
+let <name> = <expr>                 bind a value for later lines (lazy, memoized)
+candidate: <boolean expr>           ALL candidate lines must pass for an item to be evaluated at all
+hide: <boolean expr>                ANY true hide line hides the item
+score: <numeric expr>               contributes to the item's score (multiple score lines add up)
+tier(<points>): <boolean expr>      tier system: if true, item's tier score is <points>
+veto(<points>): <boolean expr>      if true, subtracts <points> from the item's score
+<points>: <boolean expr>            legacy weighted line == veto(<points>)
+label '<Text>': <boolean expr>      if true, '<Text>' is collected as a matched label for the item
+```
+
+**Named rules:** every colon kind except `let` accepts an optional rule id
+plus an optional quoted description before the `:`
+(the text of a `label` line doubles as its rule name):
+
+```
+score('base') "starting points": 5      // parenthesized id + description
+tier('elite', 2500) "elite tier": official
+veto('slop', 300) "reason": partial     // id and weight inside the parens
+hide('junk'): group == 'Junk'
+candidate('has-pages'): pages != null
+score 'Legacy': 5                       // bare quoted name (no description)
+10 'Bonus': pages > 10                  // weighted lines take a bare name too
+```
+
+- The parenthesized form carries the id inside the parens — `kind('<id>')`
+  for score/hide/candidate, and `tier('<id>', <points>)` or
+  `tier(<points>, '<id>')` for tier/veto (the weight is required).
+- A quoted string after the closing paren is the **description** — unless the
+  id came from the legacy bare form, in which case the first string is the id
+  and a second one is the description (`veto(300) 'id' "why": …`).
+- Ids give rules an identity that `allow` (below) can target; ids,
+  descriptions and weights surface in the `explain()` breakdown (see the main spec, Public API).
+  Neither ids nor descriptions change matching semantics.
+
+**`when` blocks** gate a group of rules behind a shared boolean condition:
+
+```
+when <boolean expr> {
+    score 5: group == 'Viz'
+    hide: partial
+
+    when number == 235 {       // blocks nest
+        veto(50): true
+    }
+}
+```
+
+- The body may contain any rule kind (score/tier/veto/hide/candidate/label,
+  weighted and bare rules, `let`, nested `when`, `allow`).
+- Every nested rule is compiled as `gate and rule` (or
+  `gate ? rule : 0.0` for exact scores), so gating is pure compile-time
+  composition — runtime cost is unchanged.
+- `let` bindings declared inside a block remain visible after it.
+- The header expression must be boolean and may span lines (wrap in parens).
+- A `{` inside a string literal never opens a block; a variable named `when`
+  still parses as a normal rule (`when == 5` works).
+
+**`allow` exceptions** locally suppress a named rule:
+
+```
+hide 'Stale': ageDays > 90
+label 'Official': official
+
+when hasGroup(group, 'Fool’s Cover') {
+    allow 'Stale': true       // this series is exempt from the 'Stale' hide
+}
+```
+
+- `allow '<ruleId>': <boolean expr>` — when the condition is true, the named
+  rule contributes nothing for the item (hidden→false, label not collected,
+  score/tier/veto → 0). Global unnamed rules are never affected.
+- Targets may be declared later in the file (forward references are fine).
+- Every target must exist: `line N: allow references unknown rule 'X'`.
+- `allow` conditions compose with the `when` gates they sit inside.
+
+Semantics of the numeric kinds:
+
+- **score** lines are summed. A per-line `NaN` contribution counts as `0.0`
+  and a final `NaN` total (from e.g. `+Inf + -Inf`) collapses to `0.0`; ±
+  Infinity itself is preserved.
+- **tier** lines: an item gets the highest tier among the tier lines whose
+  condition is true. Tier scores replace (do not add to) each other — in the
+  current policy semantics, tiers dominate the continuous score by design
+  (gaps between tiers are larger than any continuous swing). Implementation:
+  an item's effective score = its continuous score, and tier logic lives in
+  how consumers compare.
+- **veto/weighted** lines subtract their weight when their condition is true
+  (weighted lines with negative points add).
+- **candidate** lines gate evaluation: an item failing any candidate line is
+  never scored/hidden/labeled (it is still returned in results, just outside
+  the hidden/scored/labels maps).
+- **label** lines: all matching labels are collected **in declaration order**.
+
+A program with no `score`/`hide`/`candidate`/`let` lines throws
+`"No rules found"`. There is no "else"; absence of rules means default behavior.
+
+### 2. Lexical rules
+
+- **Numbers:** decimal literals, optional `_` digit separators (`1_000_000`),
+  optional exponent suffix (`1.5e3`).
+- **Strings:** single `'…'` or double `"…"` quoted; backslash escapes.
+- **Regex literals:** passed as strings to `matches()`, written
+  `'/pattern/flags'` — the *last* `/` separates flags; flags may contain any of
+  `i` (ignore case), `s` (dot-matches-all), `m` (multiline), `x` (comments).
+  Invalid flags → error `"Invalid regex flags"`; bad pattern → `"Invalid regex"`.
+- **Comments:** `// …` to end of line, `/* … */` spanning lines. Both are
+  inert (they are NOT the legacy mechanism; the compiler *rejects* the old
+  `/* hide */` prefix form with a clear error).
+- **Identifiers:** `[a-zA-Z_][a-zA-Z0-9_]*`. Built-in function names
+  (§5) cannot be shadowed by `let`.
+- **Line wrapping:** a statement continues across newlines while its `()`/`[]`
+  (and `when`-block braces) are unbalanced; strings are ignored while scanning.
+  Array literals and call arguments accept trailing commas.
+
+### 3. Operators (by precedence, tightest first)
+
+```
+( )  [ ]                       grouping / array literal [a, b, c]
+!  unary -                     not, negation
+*  /                           arithmetic ('/' by zero → 0.0)
++  -                           arithmetic
+<  <=  >  >=                   comparisons (null/NaN-aware)
+== !=                          equality (valuesEqual: null==null true; NaN==NaN false)
+in                             membership: x in list-or-string (case-insensitive contains)
+and  &&                        logical and (short-circuit)
+or  ||                         logical or (short-circuit)
+?:                             ternary  condition ? then : else
+??                             null/NaN coalescing (lazy right side)
+=                              only inside let lines
+```
+
+**Truthiness (`isTruthy`):** `true`; non-null non-empty values per `valuesEqual`
+semantics; **`NaN` and `null` are falsy**; numbers: non-zero truthy.
+
+**Null & NaN rules:**
+- `??` returns the left side unless it is `null` or `NaN`.
+- Comparisons with `null`: `x != null` works; ordering comparisons (`<`, `<=`,
+  `>`, `>=`) with **`null` or `NaN` on either side are `false`** rather than
+  throwing or coercing. `==`/`!=` are unchanged (`null == null` is true).
+- `a / b` with `b == 0` yields `0.0` (no exception, no Infinity).
+- Arithmetic with `null` yields `null` (propagates through `??`).
+
+**Arrays:** `[a, b, c]` literals; used with `in` and passed to functions.
+
+### 4. Variables and typing
+
+- Variables are declared to the compiler as `Map<String, VariableType>` where
+  `enum class VariableType { UNKNOWN, BOOLEAN, NUMBER, STRING, LIST }` (a
+  `LIST` variable binds a `List<String>` usable by matcher functions and `in`),
+  or as a plain `Set<String>` (untyped).
+- Referencing an unknown variable → compile error
+  `"line N: Unknown variable 'name'"`.
+- Type checking: `hide:`/`candidate:`/`tier:`/`veto:`/`label:`/`?:`-condition
+  must be **Boolean**; `score:` must be **Numeric**. Error shapes:
+  - `"Expected a Boolean expression, but found a numeric expression; use 'score:' for numeric values"`
+  - `"Expected a Boolean expression"`
+  - `"Expected a numeric expression, but found a Boolean expression"`
+  Untyped (Set-declared) variables are checked loosely (runtime truthiness).
+- **Bucket-derived variables** (bucket facts — see the main spec, “BucketIndex” section) may only be referenced if they appear in
+  the known-variables argument passed to `compile` (opt-in). `candidate:` lines
+  may **never** reference them (facts are computed after the candidate gate).
+
+### 5. Built-in functions
+
+| Function | Args | Result | Notes |
+|---|---|---|---|
+| `includes(haystack, needle, …)` | String or List<String>, 1+ strings-or-lists | Boolean | Case-insensitive contains. Needles may be string literals, array literals, or let-bound lists — list needles are flattened into the compile-time matcher. List haystack: true if any item contains any needle. Null haystack → false. |
+| `hasWord(haystack, word, …)` | String, 1+ strings-or-lists | Boolean | Word-level match: both sides normalized, haystack padded with spaces, needles normalized and padded; matches if padded needle appears. List needles flatten into the compile-time matcher. |
+| `hasGroup(haystack, group, …)` | String, 1+ strings-or-lists | Boolean | Deterministic group-name identity (no fuzzy matching): haystack split on collaboration separators (`&`, `/`, `,`, `+`, `×`, `\|`, `;`); each part and needle canonicalized (normalize → drop apostrophes → tokenize → strip trailing generic scan suffixes while >1 token → join → strip attached suffix if a non-empty prefix remains, e.g. `flamescans`→`flame`, `s2scans`→`s2`, `s2manga` stays). Literal needles precompute a canonical set at compile time (O(1) membership); list needles flatten too. |
+| `matches(value, '/re/flags')` | String, String | Boolean | Regex `containsMatchIn`. Pattern precompiled at parse time. |
+| `norm(x)` | String? | String | Normalization (below). |
+| `min(a, b, …)` / `max(a, b, …)` | 1+ numerics (or a list) | Number | NaN-skipping in interval analysis. |
+| `abs(x)` | Number | Number | |
+| `clamp(x, lo, hi)` | 3 numbers | Number | |
+| `exp(x)` / `ln(x)` | Number | Number | `ln` of ≤0 → error-guarded (interval UNBOUNDED; eval yields natural log of positive input). |
+| `sigmoid(x)` | Number | Number | `1 / (1 + exp(-x))`. |
+| `sqrt(x)` | Number | Number | Null if x < 0 / null / NaN. |
+| `pow(base, exp)` | 2 numbers | Number | Null if undefined (`0^-1`, negative base fractional exp) or result overflows to ±Inf. |
+| `tanh(x)` | Number | Number | Saturates to ±1, never overflows. |
+| `log1p(x)` | Number | Number | Null if x ≤ -1. |
+| `log10(x)` | Number | Number | Null if x ≤ 0. |
+| `softplus(x)` | Number | Number | Overflow-safe `max(x,0) + ln(1+e^-abs(x))`. |
+| `between(x, lo, hi)` | 3 numbers | Boolean | Inclusive range check; false if any arg is null/NaN or `lo > hi`. |
+| `coalesce(a, b, …)` | 1+ any | first non-null non-NaN | Lazy: later args not evaluated if earlier is non-null. |
+
+**Finite-result guarantee:** all math builtins (`exp`, `ln`, `sigmoid`,
+`sqrt`, `pow`, `tanh`, `log1p`, `log10`, `softplus`) return `null` instead of
+`NaN`/`±Infinity` on any input outside their domain or any non-finite result,
+so `??`/`coalesce` can always recover. `exp(1000)` → `null`, `ln(-1)` → `null`,
+`sigmoid(+Inf)` → `1`.
+
+**`normalize(x)` (used by `norm`, `hasWord`, `hasGroup`):** NFKD decompose →
+strip Latin combining marks (non-Latin marks kept, so Japanese dakuten/handakuten
+survive) → fold non-decomposing Latin letters (`ß`→`ss`, `æ`→`ae`, `œ`→`oe`,
+`ø`→`o`, `ł`→`l`, `ı`→`i`) and curly quotes/apostrophes to ASCII `'` → lowercase
+with `Locale.ROOT` → collapse separators to single spaces (whitespace, `_`, `.`,
+and all Unicode **format** (`\p{Cf}`) and **dash punctuation** (`\p{Pd}`)
+characters) → recompose to **NFC** (Hangul jamo and Japanese voiced marks end up
+canonical again) → trim. Result is **LRU-cached** (max 256 entries, pure
+function). `wordCorpus(x)` renders the normalized text as a space-separated
+token sequence (every non-token character becomes a space); compiled `hasWord`
+matchers index this form so punctuation like `[Asura]` or `Asura/Flame` yields
+the same token boundaries as runtime matching.
+
+### 6. Errors
+
+All compile errors are `SelExprException` (public, declared in `SelExpr.kt`,
+carries the optional `cause`) with a `line N: ` prefix where relevant
+(unknown variable, syntax, arity, type). `N` is the **first line of the
+statement** (multi-line statements report their start line; line numbers inside
+`when` bodies stay absolute). Expression nesting beyond **256** levels
+→ `"Rule expression nesting depth is too deep"` (a `StackOverflowError` is
+caught and rethrown as this). Arity errors are per-function and descriptive,
+e.g. `"includes() needs a haystack and at least one needle"`. An `allow`
+targeting an undeclared rule → `"line N: allow references unknown rule 'X'"`.
+Extension preference listeners that validate user rules catch
+`SelExprException` specifically and surface `message` in a toast.
+
