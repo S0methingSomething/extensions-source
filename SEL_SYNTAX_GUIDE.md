@@ -242,3 +242,47 @@ targeting an undeclared rule → `"line N: allow references unknown rule 'X'"`.
 Extension preference listeners that validate user rules catch
 `SelExprException` specifically and surface `message` in a toast.
 
+## 7. Per-extension variables (porting rules)
+
+The engine is shared; each extension declares which variables exist. A rule
+written for one extension references the other's variables only if they are
+declared below — otherwise compile fails with
+`Unknown variable 'name' or forward let binding`.
+
+| Variable | Toonkotsu | MangaDot (mangadotnet) |
+| --- | --- | --- |
+| `group` / `scanlator` | `group` (upload group) | `scanlator`, with `group` bound as an **alias** of the same value |
+| `chapter` | chapter label text | chapter name (`SChapter.name`) |
+| `slug` | group slug | **always null** |
+| `number`, `ageDays`, `title` | yes | yes |
+| `source` | per-upload source code | parsed from the chapter URL when referenced |
+| `volume` | upload volume number | **always null** (bucketing uses a flat scope) |
+| `pages` | upload page count | from the page-count memo; **usually null** |
+| `partial` | real flag | **always false** |
+| `isAlt` | alt-upload flag | **always false** (no alt system) |
+| `size`, `width` | upload size (MB) / width (px) | **always null** (API does not provide them) |
+| `likes` | like count (fetched when referenced) | **always null** (no likes API) |
+| `groupRank` | rank of the group in *Preferred groups* | rank of the scanlator in *Scanlator priority* (substring, case-insensitive) |
+| `sourceRank`, `preferredSources` | yes | **always null** |
+| `preferredGroups` | *Preferred groups* list | **same list as `preferredScanlators`** |
+| `preferredScanlators` | n/a | *Scanlator priority* list |
+| `genres`, `status` | series scoring constants | from the series metadata (`genres` is the genre string; `status` is `"ongoing"`/`"completed"`/`"cancelled"`) |
+| `type`, `year`, `originalLanguage`, `seriesSlug` | series scoring constants | **always null** |
+| Bucket facts (`isDecimal`, `parts`, `fullExists`, `fullSameGroup`, `fullExistsAnyVolume`, `fullPages`, `decimalPagesSum`, `isCleanBody`) | yes | yes (page-count permitting) |
+
+**Porting notes:**
+
+- Every MangaDot-side stub (`slug`, `volume`, `size`, `width`, `likes`,
+  `isAlt`, `sourceRank`, `type`, `year`, …) binds `null` or a neutral value.
+  Rules must **null-guard** them (`size != null and size > 0`, `likes ?? 0`) —
+  a well-guarded toonkotsu rule degrades gracefully: the BPP/size quality
+  pipeline falls back to trait priors and the likes score contributes 0.
+- `group` works on both, but on MangaDot it carries the scanlator string
+  (`"Group A • Group B"` when a chapter has multiple), not a single group.
+- `preferredGroups` on MangaDot is fed from the *Scanlator priority*
+  preference, so `groupRank`- and `preferredGroups`-driven rules port
+  unchanged; `preferredSources`/`sourceRank` have no equivalent.
+- MangaDot applies rules only while **Deduplicate chapters** is enabled, and
+  the winner loop is strict-max with a scanlator-priority fallback on ties
+  (toonkotsu has three chapter-list modes instead).
+

@@ -310,4 +310,81 @@ class ChapterRulesTest {
         assertEquals("", formatChapterLabels("[{labels}]", emptyList()))
         assertEquals("", formatChapterLabels("   ", listOf("Official")))
     }
+
+    @Test
+    fun `group pages and partial aliases are bound for rules`() {
+        val slow = chapter(1f, "Slow Scans", "slow")
+        val fast = chapter(1f, "Fast", "fast")
+        val rules = SelExpr.compile(
+            "hide: partial\n" +
+                "score: group == 'Slow Scans' ? 5 : 0\n" +
+                "score: pages == null ? 0 : 2",
+            RULE_VARIABLES,
+        )
+
+        val result = selectFinalChapters(
+            chapters = listOf(fast, slow),
+            deduplicate = true,
+            rules = rules,
+            title = "Series",
+            // Fast outranks Slow in the fallback priority, so only the
+            // group-alias score can make Slow win — proving the alias is bound.
+            preferredScanlators = listOf("Fast"),
+        )
+
+        assertSame(slow, result.single())
+    }
+
+    @Test
+    fun `chapter name groupRank and series constants bind for rules`() {
+        val priority = chapter(1f, "Priority Scans", "prio")
+        val other = chapter(1f, "Other Scans", "other")
+        val rules = SelExpr.compile(
+            "score: groupRank == 0 ? 5 : 0\n" +
+                "score: chapter != null and includes(chapter, 'Chapter 1') ? 1 : 0\n" +
+                "score: status == 'ongoing' ? 2 : 0\n" +
+                "score: genres != null and includes(genres, 'Action') ? 1 : 0",
+            RULE_VARIABLES,
+        )
+
+        val result = selectFinalChapters(
+            chapters = listOf(other, priority),
+            deduplicate = true,
+            rules = rules,
+            title = "Series",
+            preferredScanlators = listOf("Priority Scans"),
+            seriesConstants = mapOf(
+                "status" to "ongoing",
+                "genres" to "Action, Adventure",
+            ),
+        )
+
+        // groupRank 0 (priority list) + chapter name + status + genres all fire
+        // for the Priority Scans upload only.
+        assertSame(priority, result.single())
+    }
+
+    @Test
+    fun `ported toonkotsu stubs stay null instead of throwing`() {
+        val upload = chapter(1f, "Some Scans", "some")
+        val rules = SelExpr.compile(
+            "candidate: true\n" +
+                "score: (size ?? 0) + (width ?? 0) + (likes ?? 0) + (volume ?? 0)\n" +
+                "hide: isAlt\n" +
+                "label 'Alt': isAlt\n" +
+                "score: slug == null ? 1 : 0",
+            RULE_VARIABLES,
+        )
+
+        val result = selectFinalChapters(
+            chapters = listOf(upload),
+            deduplicate = true,
+            rules = rules,
+            title = "Series",
+            preferredScanlators = listOf("Some Scans"),
+        )
+
+        assertEquals(1, result.size)
+        assertTrue(result.contains(upload))
+    }
 }

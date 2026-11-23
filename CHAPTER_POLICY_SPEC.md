@@ -406,7 +406,14 @@ Site: `mangadot.net`. `SChapter`-based (no custom DTOs for chapters).
 - Page counts come from `SChapter.memo[CHAPTER_PAGE_COUNT_MEMO =
   "mangadotnet_page_count"]` (written during parse); `VOLUME_SCOPE =
   "mangadotnet"` (no volume data → all items one volume scope).
-- Adapter binds `scanlator`, `source` (parsed from chapter url JSON), `number`;
+- Rule variables `RULE_VARIABLES` = `scanlator` (alias: `group` — both bind
+  the same value so toonkotsu-style rules port over), `source` (parsed from
+  chapter url JSON), `number`, `ageDays`, `title`, `preferredScanlators`,
+  `pages` (memo page count, usually `null` unless parse memoized it),
+  `partial` (always `false` — the API has no partial concept), plus the 8
+  bucket facts.
+- Adapter binds `scanlator`, `group` (same value), `pages`, `partial`,
+  `source` (parsed from chapter url JSON), `number`;
   `uploadedAtMillis = date_upload.takeIf { it > 0 }`.
 - Prefs: `pref_deduplicate_chapters` (switch, gates everything below),
   `pref_scanlator_priority`, `pref_chapter_rules` (validated),

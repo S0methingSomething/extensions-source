@@ -13,11 +13,31 @@ import kotlin.time.Instant
 
 internal val RULE_VARIABLES = setOf(
     "scanlator",
+    "group",
+    "chapter",
+    "slug",
     "source",
     "number",
+    "volume",
     "ageDays",
     "title",
     "preferredScanlators",
+    "preferredGroups",
+    "preferredSources",
+    "pages",
+    "partial",
+    "isAlt",
+    "size",
+    "width",
+    "likes",
+    "groupRank",
+    "sourceRank",
+    "genres",
+    "type",
+    "year",
+    "status",
+    "originalLanguage",
+    "seriesSlug",
     "isDecimal",
     "parts",
     "fullExists",
@@ -47,9 +67,10 @@ internal fun selectFinalChapters(
     preferredScanlators: List<String>,
     labelTemplate: String = "",
     now: Instant = Clock.System.now(),
+    seriesConstants: Map<String, Any?> = emptyMap(),
 ): List<SChapter> {
     val finalChapters = if (deduplicate && chapters.isNotEmpty()) {
-        deduplicateChapters(chapters, rules, title, preferredScanlators, labelTemplate, now)
+        deduplicateChapters(chapters, rules, title, preferredScanlators, labelTemplate, now, seriesConstants)
     } else {
         chapters
     }
@@ -69,14 +90,21 @@ private fun deduplicateChapters(
     preferredScanlators: List<String>,
     labelTemplate: String,
     now: Instant,
+    seriesConstants: Map<String, Any?>,
 ): List<SChapter> {
     val rules = rawRules?.specialize(
         mapOf(
             "title" to title,
             "preferredScanlators" to preferredScanlators,
-        ),
+            // Ported rules expect the toonkotsu-style preferred lists; mangadot
+            // only has scanlator preferences, so preferredSources stays unknown.
+            "preferredGroups" to preferredScanlators,
+            "preferredSources" to null,
+        ) + seriesConstants,
     )
-    val policy = ChapterPolicy(adapter = chapterAdapter(rules?.variables.orEmpty()))
+    val policy = ChapterPolicy(
+        adapter = chapterAdapter(rules?.variables.orEmpty(), preferredScanlators),
+    )
     val report = policy.evaluate(items = chapters, rules = rules, nowMillis = now.toEpochMilliseconds())
 
     val priorityPatterns = scanlatorPriorityPatterns(preferredScanlators)
@@ -127,7 +155,10 @@ private fun deduplicateChapters(
     return result
 }
 
-private fun chapterAdapter(variables: Set<String>) = ChapterAdapter<SChapter>(
+private fun chapterAdapter(
+    variables: Set<String>,
+    preferredScanlators: List<String>,
+) = ChapterAdapter<SChapter>(
     id = { it.url },
     number = { it.chapter_number.toDouble() },
     volume = { VOLUME_SCOPE },
@@ -137,9 +168,28 @@ private fun chapterAdapter(variables: Set<String>) = ChapterAdapter<SChapter>(
     uploadedAtMillis = { it.date_upload.takeIf { date -> date > 0L } },
     bindFields = { chapter, bind ->
         bind("scanlator", chapter.scanlator)
+        bind("group", chapter.scanlator)
+        bind("chapter", chapter.name)
+        bind("number", chapter.chapter_number)
+        bind("pages", chapter.memo[CHAPTER_PAGE_COUNT_MEMO]?.intOrNull)
+        bind("partial", false)
+        // Ported rules read toonkotsu-shaped variables the API does not provide;
+        // null/neutral bindings keep the rules' own null guards working.
+        bind("slug", null)
+        bind("volume", null)
+        bind("isAlt", false)
+        bind("size", null)
+        bind("width", null)
+        bind("likes", null)
+        bind("sourceRank", null)
+        bind(
+            "groupRank",
+            preferredScanlators.indexOfFirst { needle ->
+                chapter.scanlator?.contains(needle, ignoreCase = true) == true
+            }.takeIf { it >= 0 },
+        )
         // The URL is a JSON document; parse it only when a rule actually reads the source
         if ("source" in variables) bind("source", chapter.url.parseAs<ChapterUrl>().source)
-        bind("number", chapter.chapter_number)
     },
 )
 

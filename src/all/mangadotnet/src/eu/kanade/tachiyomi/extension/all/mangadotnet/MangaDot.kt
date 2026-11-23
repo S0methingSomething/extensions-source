@@ -584,6 +584,7 @@ abstract class MangaDot :
             title = manga.title,
             preferredScanlators = commaList(PREFERRED_SCANLATORS, ""),
             labelTemplate = preferences.getString(CHAPTER_TITLE_LABELS, CHAPTER_TITLE_LABELS_DEFAULT).orEmpty(),
+            seriesConstants = seriesConstants(manga),
         )
 
         finalChapters
@@ -621,6 +622,25 @@ abstract class MangaDot :
     private fun chapterRules(): Rules? = preferences.getString(CHAPTER_RULES, null)
         ?.takeIf { it.isNotBlank() }
         ?.let { chapterRulesCache.getOrCompile(it) }
+
+    // Series-level rule variables. Only genres and status are known here;
+    // the rest are bound as null so ported rules fall through their own guards.
+    private fun seriesConstants(manga: SManga): Map<String, Any?> = buildMap {
+        manga.genre?.takeIf { it.isNotBlank() }?.let { put("genres", it) }
+        put(
+            "status",
+            when (manga.status) {
+                SManga.ONGOING -> "ongoing"
+                SManga.COMPLETED -> "completed"
+                SManga.CANCELLED -> "cancelled"
+                else -> null
+            },
+        )
+        put("type", null)
+        put("year", null)
+        put("originalLanguage", null)
+        put("seriesSlug", null)
+    }
 
     private fun commaList(key: String, default: String) = preferences.getString(key, default).orEmpty().split(',').map(String::trim).filter(String::isNotEmpty)
 
@@ -803,9 +823,14 @@ abstract class MangaDot :
                 "Duplicates of a chapter are ranked by the summed scores; the highest-scoring copy wins, " +
                 "and ties fall back to scanlator priority"
             dialogTitle = "Chapter scoring rules"
-            dialogMessage = "Available values:\n" +
-                "Chapters: scanlator, source, number, ageDays, title, preferredScanlators\n" +
-                "Bucket facts: isDecimal, parts, fullExists, fullSameGroup, fullExistsAnyVolume, fullPages, decimalPagesSum, isCleanBody"
+            dialogMessage = """
+                Available values:
+                Chapters: scanlator (alias: group), chapter, number, ageDays, title, source, pages, partial
+                Preferences: preferredScanlators, preferredGroups (same list), groupRank, preferredSources, sourceRank
+                Series: genres, status, type, year, originalLanguage, seriesSlug (type/year/origin/slug are null on MangaDot)
+                Ported-rule stubs (null/neutral, see the syntax guide): slug, volume, isAlt, size, width, likes
+                Bucket facts: isDecimal, parts, fullExists, fullSameGroup, fullExistsAnyVolume, fullPages, decimalPagesSum, isCleanBody
+            """.trimIndent()
             setDefaultValue("")
             setEnabled(preferences.getBoolean(DEDUPLICATE_CHAPTERS, false))
             setOnBindEditTextListener { editText ->
