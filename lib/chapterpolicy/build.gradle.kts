@@ -15,7 +15,6 @@ android {
 
 dependencies {
     api(project(":lib:selexpr"))
-    implementation(libs.coroutines.core)
 
     testImplementation(libs.bundles.common)
     testImplementation(libs.junit)
