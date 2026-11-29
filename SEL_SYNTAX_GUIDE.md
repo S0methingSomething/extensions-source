@@ -251,38 +251,44 @@ declared below — otherwise compile fails with
 
 | Variable | Toonkotsu | MangaDot (mangadotnet) |
 | --- | --- | --- |
-| `group` / `scanlator` | `group` (upload group) | `scanlator`, with `group` bound as an **alias** of the same value |
-| `chapter` | chapter label text | chapter name (`SChapter.name`) |
+| `group` / `scanlator` | `group` (upload group) | `group` and `scanlator` both bind the `" & "`-joined co-uploader string (`hasGroup` splits on `&`; UI display uses `" • "`) |
+| `chapter` | chapter label text | formatted chapter/volume name (`displayName`) |
 | `slug` | group slug | **always null** |
-| `number`, `ageDays`, `title` | yes | yes |
-| `source` | per-upload source code | parsed from the chapter URL when referenced |
-| `volume` | upload volume number | **always null** (bucketing uses a flat scope) |
-| `pages` | upload page count | from the page-count memo; **usually null** |
+| `number`, `ageDays`, `title` | yes | yes (`number` is `null` on volumes) |
+| `source` | per-upload source code | per-upload `source` string from the API |
+| `volume` | upload volume number | upload volume number (also drives per-volume bucketing) |
+| `pages` | upload page count | API `pageCount` on chapters (`null` on volumes) |
 | `partial` | real flag | **always false** |
 | `isAlt` | alt-upload flag | **always false** (no alt system) |
 | `size`, `width` | upload size (MB) / width (px) | **always null** (API does not provide them) |
 | `likes` | like count (fetched when referenced) | **always null** (no likes API) |
-| `groupRank` | rank of the group in *Preferred groups* | rank of the scanlator in *Scanlator priority* (substring, case-insensitive) |
-| `sourceRank`, `preferredSources` | yes | **always null** |
+| `groupRank` | rank of the group in *Preferred groups* | 0-based rank in *Preferred scanlators* (exact case-insensitive match against each group or full display string) |
+| `sourceRank`, `preferredSources` | yes | **always null** / **empty list** |
 | `preferredGroups` | *Preferred groups* list | **same list as `preferredScanlators`** |
-| `preferredScanlators` | n/a | *Scanlator priority* list |
-| `genres`, `status` | series scoring constants | from the series metadata (`genres` is the genre string; `status` is `"ongoing"`/`"completed"`/`"cancelled"`) |
-| `type`, `year`, `originalLanguage`, `seriesSlug` | series scoring constants | **always null** |
-| Bucket facts (`isDecimal`, `parts`, `fullExists`, `fullSameGroup`, `fullExistsAnyVolume`, `fullPages`, `decimalPagesSum`, `isCleanBody`) | yes | yes (page-count permitting) |
+| `preferredScanlators` | n/a | *Preferred scanlators* list (defaults to official publishers) |
+| `genres`, `status` | series scoring constants | typed `List<String>` (`genres` + sorted tags) and `"ongoing"`/`"completed"`/`"hiatus"`/`"cancelled"` (or `null`) |
+| `type`, `year`, `originalLanguage`, `seriesSlug` | series scoring constants | from series metadata (`"Manga"`/`"Manhwa"`/`"Manhua"`/`"OEL"`/`"One Shot"`, `year`, `"ja"`/`"ko"`/`"zh"`/`"en"`, slug; `null` when absent) |
+| Bucket facts (`isDecimal`, `parts`, `fullExists`, `fullSameGroup`, `fullExistsAnyVolume`, `fullPages`, `decimalPagesSum`, `isCleanBody`) | yes | yes (per-volume and per-group bucketed via `volume` and `group`) |
 
 **Porting notes:**
 
-- Every MangaDot-side stub (`slug`, `volume`, `size`, `width`, `likes`,
-  `isAlt`, `sourceRank`, `type`, `year`, …) binds `null` or a neutral value.
+- Every MangaDot-side stub (`slug`, `size`, `width`, `likes`, `sourceRank`,
+  `partial`, `isAlt`, …) binds a typed `null`, `false`, or `emptyList()`.
   Rules must **null-guard** them (`size != null and size > 0`, `likes ?? 0`) —
   a well-guarded toonkotsu rule degrades gracefully: the BPP/size quality
   pipeline falls back to trait priors and the likes score contributes 0.
-- `group` works on both, but on MangaDot it carries the scanlator string
-  (`"Group A • Group B"` when a chapter has multiple), not a single group.
-- `preferredGroups` on MangaDot is fed from the *Scanlator priority*
-  preference, so `groupRank`- and `preferredGroups`-driven rules port
-  unchanged; `preferredSources`/`sourceRank` have no equivalent.
-- MangaDot applies rules only while **Deduplicate chapters** is enabled, and
-  the winner loop is strict-max with a scanlator-priority fallback on ties
-  (toonkotsu has three chapter-list modes instead).
+- `group` and `scanlator` both bind `" & "`-joined co-uploader group names
+  (matching `hasGroup()` collaboration separators; `SChapter.scanlator` displays
+  `" • "`).
+- `preferredGroups` on MangaDot is fed from the *Preferred scanlators*
+  preference, so `groupRank`-, `preferredGroups`-, `genres` (`List<String>`)-,
+  `type`-, `year`-, `originalLanguage`-, `status`-, and `seriesSlug`-driven
+  rules port unchanged; `preferredSources` is `emptyList()` and `sourceRank` is
+  `null`.
+- MangaDot evaluates `ChapterPolicy` (`hide:`, `candidate:`, `label`) in
+  **all** modes (whether *Deduplicate chapters* is on or off). When
+  *Deduplicate chapters* is enabled, duplicate positive chapter numbers pick a
+  winner by rule score descending then `groupRank` ascending (breaking ties
+  only among top-scoring uploads); volumes and non-positive chapters stay
+  unmerged (toonkotsu has three chapter-list modes instead).
 

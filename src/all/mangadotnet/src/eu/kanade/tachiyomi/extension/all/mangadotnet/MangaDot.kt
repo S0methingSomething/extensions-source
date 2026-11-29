@@ -21,7 +21,6 @@ import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.lib.selexpr.CompiledRulesCache
 import keiyoushi.lib.selexpr.Rules
-import keiyoushi.lib.selexpr.SelExpr
 import keiyoushi.lib.selexpr.SelExprException
 import keiyoushi.network.Fetch
 import keiyoushi.network.fetch
@@ -30,12 +29,10 @@ import keiyoushi.source.KeiSource
 import keiyoushi.utils.firstInstance
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.get
-import keiyoushi.utils.getPreferences
+import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.int
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonElement
-import keiyoushi.utils.toJsonString
-import keiyoushi.utils.tryParse
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.Serializable
@@ -56,7 +53,6 @@ import okhttp3.Response
 import java.io.IOException
 import java.util.Locale
 import kotlin.time.Duration.Companion.hours
-import kotlin.time.Instant
 
 @Source
 abstract class MangaDot :
@@ -64,7 +60,7 @@ abstract class MangaDot :
     ConfigurableSource {
 
     // =============================== Setup ===============================
-    private val preferences: SharedPreferences = getPreferences {
+    private val preferences: SharedPreferences by getPreferencesLazy {
         val oldChapterKey = "pref_fetch_volume"
         if (contains(oldChapterKey)) {
             val fetchVolumes = getBoolean(oldChapterKey, false)
@@ -114,7 +110,7 @@ abstract class MangaDot :
         }
     }
 
-    private val chapterRulesCache = CompiledRulesCache(RULE_VARIABLES)
+    private val chapterRulesCache = CompiledRulesCache(CHAPTER_RULE_VARIABLES)
 
     private val allOrigins = setOf("JP", "KR", "CN", "EN", "ONESHOT")
 
@@ -493,21 +489,30 @@ abstract class MangaDot :
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate = coroutineScope {
-        val detailsDeferred = async {
+        val detailsDataDeferred = async {
             if (fetchDetails) {
                 val url = "$baseUrl/manga/${manga.url}.data?_routes=pages/MangaDetailPage".toHttpUrl()
-                val data = client.get(url, Fetch.XHR).use { it.decodeRscAs<Data<MangaData>>().data }
-                data.mangaData.manga.toSManga(baseUrl, showTagsPref(), data.mangaData.volumeCount)
+                client.get(url, Fetch.XHR).use { it.decodeRscAs<Data<MangaData>>().data.mangaData }
             } else {
-                manga
+                null
             }
         }
 
         val chaptersDeferred = async {
-            if (fetchChapters) fetchChapterListInternal(manga) else chapters
+            if (fetchChapters) {
+                fetchChapterListInternal(manga) {
+                    detailsDataDeferred.await()?.manga?.scoringContext(showTagsPref())
+                }
+            } else {
+                chapters
+            }
         }
 
-        SMangaUpdate(detailsDeferred.await(), chaptersDeferred.await())
+        val updatedManga = detailsDataDeferred.await()
+            ?.let { it.manga.toSManga(baseUrl, showTagsPref(), it.volumeCount) }
+            ?: manga
+
+        SMangaUpdate(updatedManga, chaptersDeferred.await())
     }
 
     override suspend fun fetchRelatedMangaList(manga: SManga): List<SManga> = coroutineScope {
@@ -533,18 +538,21 @@ abstract class MangaDot :
     }
 
     // ============================= Chapters ==============================
-    private suspend fun fetchChapterListInternal(manga: SManga): List<SChapter> = coroutineScope {
+    private suspend fun fetchChapterListInternal(
+        manga: SManga,
+        fetchSeriesContext: suspend () -> Map<String, Any?>?,
+    ): List<SChapter> = coroutineScope {
         val mode = chapterModePref()
         val deduplicate = preferences.getBoolean(DEDUPLICATE_CHAPTERS, false)
 
-        val chapters = async {
+        val chaptersDeferred = async {
             if (mode != "volumes") {
-                fetchChaptersList(manga)
+                fetchChapterUploads(manga)
             } else {
                 emptyList()
             }
         }
-        val volumes = async {
+        val volumesDeferred = async {
             if (mode != "chapters") {
                 val volumesUrl = "$baseUrl/api/manga/${manga.url}/volumes".toHttpUrl().newBuilder().apply {
                     queryLang?.let { addQueryParameter("lang", it) }
@@ -552,95 +560,50 @@ abstract class MangaDot :
                 client.get(volumesUrl, Fetch.XHR).use { response ->
                     response.parseAs<List<Volume>>()
                         .filter { it.language == null || it.language.equals(lang, true) || it.language.equals(queryLang, true) }
-                        .map { volume ->
-                            SChapter.create().apply {
-                                url = ChapterUrl(volume.id.toString(), volume.source, true).toJsonString()
-                                name = "Volume ${(volume.volume ?: 0f).toString().removeSuffix(".0")}"
-                                chapter_number = 0f
-                                scanlator = volume.groups.map { it.name }.takeIf { it.isNotEmpty() }?.joinToString(" • ")
-                                    ?: (volume.group ?: volume.scanlator)?.takeIf { it.isNotBlank() }
-                                date_upload = Instant.tryParse(volume.date?.replace(" ", "T"))
-                            }
-                        }
+                        .map(Volume::toUpload)
                 }
             } else {
                 emptyList()
             }
         }
 
-        val chaptersResult = chapters.await()
-        val volumesResult = volumes.await()
+        val chaptersResult = chaptersDeferred.await()
+        val volumesResult = volumesDeferred.await()
 
-        val allChapters = if (mode == "volumes" && volumesResult.isEmpty()) {
-            fetchChaptersList(manga)
+        val allUploads = if (mode == "volumes" && volumesResult.isEmpty()) {
+            fetchChapterUploads(manga)
         } else {
             chaptersResult + volumesResult
         }
 
-        val finalChapters = selectFinalChapters(
-            chapters = allChapters,
+        val seriesContext = fetchSeriesContext() ?: seriesScoringContext(manga)
+
+        selectFinalChapters(
+            uploads = allUploads,
             deduplicate = deduplicate,
             rules = chapterRules(),
-            title = manga.title,
-            preferredScanlators = commaList(PREFERRED_SCANLATORS, ""),
+            title = seriesContext["title"] as? String ?: manga.title,
+            preferredScanlators = commaList(PREFERRED_SCANLATORS, DEFAULT_PREFERRED_SCANLATORS),
             labelTemplate = preferences.getString(CHAPTER_TITLE_LABELS, CHAPTER_TITLE_LABELS_DEFAULT).orEmpty(),
-            seriesConstants = seriesConstants(manga),
+            seriesConstants = seriesContext,
         )
-
-        finalChapters
     }
 
-    private suspend fun fetchChaptersList(manga: SManga): List<SChapter> {
+    private suspend fun fetchChapterUploads(manga: SManga): List<MangaDotUpload> {
         val chaptersUrl = "$baseUrl/api/manga/${manga.url}/chapters/list".toHttpUrl().newBuilder().apply {
             queryLang?.let { addQueryParameter("lang", it) }
         }.build()
         return client.get(chaptersUrl, Fetch.XHR).use { response ->
             response.parseAs<List<Chapter>>()
                 .filter { it.language == null || it.language.equals(lang, true) || it.language.equals(queryLang, true) }
-                .map { chapter ->
-                    SChapter.create().apply {
-                        url = ChapterUrl(chapter.id.toString(), chapter.source, false).toJsonString()
-                        name = buildString {
-                            val number = chapter.number?.toString()?.removeSuffix(".0") ?: "0"
-                            val name = chapter.name ?: ""
-                            if (!name.contains(number)) append("Chapter ", number, ": ")
-                            append(name.trim())
-                        }
-                        chapter_number = chapter.number ?: 0f
-                        scanlator = chapter.groups.map { it.name }.takeIf { it.isNotEmpty() }?.joinToString(" • ")
-                            ?: (chapter.group ?: chapter.scanlator)?.takeIf { it.isNotBlank() }
-                        date_upload = Instant.tryParse(chapter.date?.replace(" ", "T"))
-                        chapter.pageCount?.let { pageCount ->
-                            memo = JsonObject(memo + (CHAPTER_PAGE_COUNT_MEMO to JsonPrimitive(pageCount)))
-                        }
-                    }
-                }
+                .map(Chapter::toUpload)
                 .asReversed()
         }
     }
 
     private fun chapterRules(): Rules? = preferences.getString(CHAPTER_RULES, null)
         ?.takeIf { it.isNotBlank() }
-        ?.let { chapterRulesCache.getOrCompile(it) }
-
-    // Series-level rule variables. Only genres and status are known here;
-    // the rest are bound as null so ported rules fall through their own guards.
-    private fun seriesConstants(manga: SManga): Map<String, Any?> = buildMap {
-        manga.genre?.takeIf { it.isNotBlank() }?.let { put("genres", it) }
-        put(
-            "status",
-            when (manga.status) {
-                SManga.ONGOING -> "ongoing"
-                SManga.COMPLETED -> "completed"
-                SManga.CANCELLED -> "cancelled"
-                else -> null
-            },
-        )
-        put("type", null)
-        put("year", null)
-        put("originalLanguage", null)
-        put("seriesSlug", null)
-    }
+        ?.let(chapterRulesCache::getOrCompile)
 
     private fun commaList(key: String, default: String) = preferences.getString(key, default).orEmpty().split(',').map(String::trim).filter(String::isNotEmpty)
 
@@ -796,7 +759,7 @@ abstract class MangaDot :
         val dedupeSwitch = SwitchPreferenceCompat(screen.context).apply {
             key = DEDUPLICATE_CHAPTERS
             title = "Deduplicate Chapters"
-            summary = "Keep only one version of each chapter, preferring selected scanlators."
+            summary = "Keep only one version of each chapter, preferring higher-scored and prioritized scanlators."
             setDefaultValue(false)
         }
         screen.addPreference(dedupeSwitch)
@@ -804,35 +767,31 @@ abstract class MangaDot :
         val priorityPref = EditTextPreference(screen.context).apply {
             key = PREFERRED_SCANLATORS
             title = "Scanlator Priority"
-            summary = "Scanlator names, comma-separated, in order of preference. First match wins; ties in the scoring rules fall back to this order"
+            summary = "Scanlator names, comma-separated, in order of preference. Feeds groupRank, preferredGroups, " +
+                "and preferredScanlators in rules; ties in scoring rules fall back to this order."
             dialogTitle = "Scanlator Priority"
-            dialogMessage = "Scanlator names, comma-separated, in order of preference. First match wins. " +
-                "Supports unofficial only if the scanlator name matches the website.\n\n" +
-                "Defaults to official sources: Manga Plus, VIZ Media, WebToon, Tapas, MangaDex, K Manga, Lezhin, " +
-                "Manga UP, Seven Seas Entertainment, Emaqi, INKR, Kodansha, Kadokawa, MangaPlaza, Comikey"
-            setDefaultValue("VIZ Media, MANGA Plus, MangaPlus, Official, WebToon, Tapas, Lezhin, MangaDex, K Manga, Manga UP, Seven Seas Entertainment, Emaqi, INKR, Kodansha USA, Kodansha Comics, Kadokawa, MangaPlaza, Comikey")
-            setEnabled(preferences.getBoolean(DEDUPLICATE_CHAPTERS, false))
+            dialogMessage = "Scanlator names, comma-separated, in order of preference. First match wins.\n\n" +
+                "Defaults to official sources: $DEFAULT_PREFERRED_SCANLATORS"
+            setDefaultValue(DEFAULT_PREFERRED_SCANLATORS)
         }
         screen.addPreference(priorityPref)
 
         val rulesPref = EditTextPreference(screen.context).apply {
             key = CHAPTER_RULES
             title = "Chapter scoring rules"
-            summary = "The deduplication policy, one rule per line: `score:`, `hide:`, `candidate:`, `label '<Text>':`, " +
+            summary = "The whole chapter policy, one rule per line: `score:`, `hide:`, `candidate:`, `label '<Text>':`, " +
                 "`tier(<points>):`, `veto(<points>):`, `<points>:` or `let <name> =` followed by an expression. " +
-                "Duplicates of a chapter are ranked by the summed scores; the highest-scoring copy wins, " +
-                "and ties fall back to scanlator priority"
+                "`hide:` and `label` apply in all modes; when deduplicating, the highest-scoring copy wins and ties fall back to scanlator priority."
             dialogTitle = "Chapter scoring rules"
             dialogMessage = """
                 Available values:
-                Chapters: scanlator (alias: group), chapter, number, ageDays, title, source, pages, partial
+                Chapters: scanlator (alias: group), chapter, number, volume, ageDays, title, source, pages, partial
                 Preferences: preferredScanlators, preferredGroups (same list), groupRank, preferredSources, sourceRank
-                Series: genres, status, type, year, originalLanguage, seriesSlug (type/year/origin/slug are null on MangaDot)
-                Ported-rule stubs (null/neutral, see the syntax guide): slug, volume, isAlt, size, width, likes
+                Series: genres, status, type, year, originalLanguage, seriesSlug
+                Ported-rule stubs (null/neutral): slug, isAlt, size, width, likes
                 Bucket facts: isDecimal, parts, fullExists, fullSameGroup, fullExistsAnyVolume, fullPages, decimalPagesSum, isCleanBody
             """.trimIndent()
             setDefaultValue("")
-            setEnabled(preferences.getBoolean(DEDUPLICATE_CHAPTERS, false))
             setOnBindEditTextListener { editText ->
                 editText.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
                 editText.setLines(8)
@@ -840,7 +799,8 @@ abstract class MangaDot :
             setOnPreferenceChangeListener { _, newValue ->
                 val source = newValue as? String ?: ""
                 try {
-                    if (source.isNotBlank()) SelExpr.compile(source, RULE_VARIABLES)
+                    chapterRulesCache.clear()
+                    if (source.isNotBlank()) chapterRulesCache.getOrCompile(source)
                     true
                 } catch (e: SelExprException) {
                     Toast.makeText(screen.context, e.message, Toast.LENGTH_LONG).show()
@@ -858,16 +818,8 @@ abstract class MangaDot :
                 "Leave the template empty to keep titles untouched"
             dialogTitle = "Chapter title labels"
             setDefaultValue(CHAPTER_TITLE_LABELS_DEFAULT)
-            setEnabled(preferences.getBoolean(DEDUPLICATE_CHAPTERS, false))
         }
         screen.addPreference(labelsPref)
-
-        dedupeSwitch.setOnPreferenceChangeListener { _, newValue ->
-            priorityPref.setEnabled(newValue as Boolean)
-            rulesPref.setEnabled(newValue)
-            labelsPref.setEnabled(newValue)
-            true
-        }
 
         // Browsing
         val nsfwPref = ListPreference(screen.context).apply {

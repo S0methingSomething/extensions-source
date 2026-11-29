@@ -387,41 +387,31 @@ it as `hide:` rules. There is also a legacy one-time migration from
 
 ## 7. MangaDot integration
 
-Site: `mangadot.net`. `SChapter`-based (no custom DTOs for chapters).
+Site: `mangadot.net`. Uses an explicit `MangaDotUpload` intermediate model built
+from `Chapter.toUpload()` and `Volume.toUpload()` before constructing
+`SChapter`s (no `SChapter.memo` page-count side channel).
 
-- `selectFinalChapters(chapters, deduplicate, rules, title, preferredScanlators, labelTemplate, now)`:
-  - If `deduplicate`: `rules.specialize({title, preferredScanlators})` →
-    `ChapterPolicy(adapter).evaluate(chapters, rules, now)` → for each
-    `chapter_number` group of `report.visible`: if number ≤ 0 or group size 1
-    keep all; else **strict-max** loop — `bestScore` starts `0.0`,
-    `ruleWinner = null`, `tied = rules == null`; a chapter wins only when its
-    score is **strictly** greater; equal scores mark `tied = true`. If tied,
-    fall back to scanlator priority patterns (user list + built-in official
-    patterns, first `containsMatchIn` on the lowercased scanlator), else first
-    in group.
-  - Labels: decorate kept chapters with `formatChapterLabels` when template
-    non-blank.
-  - Always: pad `null` scanlators with `'\u200B'` filler when any scanlator
-    exists (app treats null scanlator as "unknown" otherwise).
-- Page counts come from `SChapter.memo[CHAPTER_PAGE_COUNT_MEMO =
-  "mangadotnet_page_count"]` (written during parse); `VOLUME_SCOPE =
-  "mangadotnet"` (no volume data → all items one volume scope).
-- Rule variables `RULE_VARIABLES` = `scanlator` (alias: `group` — both bind
-  the same value so toonkotsu-style rules port over), `source` (parsed from
-  chapter url JSON), `number`, `ageDays`, `title`, `preferredScanlators`,
-  `pages` (memo page count, usually `null` unless parse memoized it),
-  `partial` (always `false` — the API has no partial concept), plus the 8
-  bucket facts.
-- Adapter binds `scanlator`, `group` (same value), `pages`, `partial`,
-  `source` (parsed from chapter url JSON), `number`;
-  `uploadedAtMillis = date_upload.takeIf { it > 0 }`.
-- Prefs: `pref_deduplicate_chapters` (switch, gates everything below),
-  `pref_scanlator_priority`, `pref_chapter_rules` (validated),
+- `fetchMangaUpdate` runs `detailsDataDeferred` and `chaptersDeferred`
+  concurrently; when details succeed, `Manga.scoringContext(showTags)` supplies
+  typed series constants (`title`, `seriesSlug`, `genres` as `List<String>`,
+  `type`, `year`, `originalLanguage`, `status`), falling back to
+  `seriesScoringContext(manga)` on chapters-only refreshes.
+- `selectFinalChapters(uploads, deduplicate, rules, title, preferredScanlators, labelTemplate, now, seriesConstants)`:
+  - Specializes `rules` with `DEFAULT_SERIES_CONSTANTS + seriesConstants + {title, preferredScanlators, preferredGroups: preferredScanlators, preferredSources: emptyList()}` (guaranteeing every series variable is bound so browse-derived `SManga` objects never fail evaluation).
+  - Evaluates `ChapterPolicy(CHAPTER_RULE_VARIABLES, chapterAdapter(groupRank)).evaluate(uploads, specializedRules, nowMillis)` in **all** modes (whether `deduplicate` is true or false), so `candidate:`, `hide:`, and `label` rules always apply.
+  - When `deduplicate` is true, groups `report.visible` by positive chapter number (keeping volumes and non-positive chapters unmerged) and picks the winner via `ChapterSelection.compareScoresDescending` followed by `ChapterSelection.compareNullableRanks(groupRank(l), groupRank(r))`, breaking ties only among top-scoring uploads using exact case-insensitive `preferredRank` matching (`MangaDotUpload.matchesGroup`).
+  - Renders `SChapter` via `upload.toSChapter(labelSuffix)` using `formatChapterLabels(labelTemplate, labels)` and `groupNames.joinToString(" • ")`.
+  - Always pads `null` scanlators with `'\u200B'` when any kept chapter has a non-null scanlator (app treats `null` scanlator as "unknown" otherwise).
+- Adapter & variables (`CHAPTER_RULE_VARIABLES`, 34 typed entries):
+  - `group` and `scanlator` both bind `groupExpressionValue` (`" & "`-joined group names so `hasGroup()` splits co-uploaders cleanly).
+  - `chapter` (`displayName`), `source` (API `source` string), `number` (`Double?`, `null` on volumes), `volume` (`Double?`, also drives `volumeKey` per-volume bucketing), `pages` (API `pageCount`, `null` on volumes), `partial` (`false`), `groupRank` (0-based `preferredRank`), `ageDays`, and the 8 bucket facts.
+  - Toonkotsu compatibility stubs (`slug`, `size`, `width`, `likes`, `sourceRank`, `isAlt`) bind typed `null` or `false` (`preferredSources` binds `emptyList()`) so ported rules with null guards work unchanged.
+- Prefs: `pref_chapter_mode` (chapters/volumes/both),
+  `pref_deduplicate_chapters` (switch; controls deduplication only, without disabling policy prefs),
+  `pref_preferred_scanlators` (defaults to `DEFAULT_PREFERRED_SCANLATORS` official publishers),
+  `pref_chapter_rules` (validated on change, clears and recompiles `CompiledRulesCache(CHAPTER_RULE_VARIABLES)`),
   `pref_chapter_title_labels` (default `[{labels}]`). Rules have **no default**
-  here (empty → engine short-circuits; behavior identical to no framework).
-- NOTE: unlike Toonkotsu, `candidate:` lines here apply **after** dedupe
-  input (engine unification) — keep default rules empty or write candidates
-  accordingly.
+  here (empty → engine short-circuits; `groupRank` tie-breaking still applies when deduplicating).
 
 ---
 

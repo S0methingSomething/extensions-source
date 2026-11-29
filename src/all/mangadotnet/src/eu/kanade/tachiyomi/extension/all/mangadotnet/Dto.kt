@@ -3,6 +3,7 @@ package eu.kanade.tachiyomi.extension.all.mangadotnet
 import eu.kanade.tachiyomi.source.model.SManga
 import keiyoushi.utils.MarkdownDescription
 import keiyoushi.utils.parseAs
+import keiyoushi.utils.tryParse
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
@@ -16,6 +17,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.serializer
 import java.util.Locale
+import kotlin.time.Instant
 
 @Serializable
 class Data<T>(
@@ -196,6 +198,41 @@ class Manga(
         private val listRegex = Regex("""\n\n(-|•|\d+\.)""")
     }
 
+    fun scoringContext(showTags: Boolean = true): Map<String, Any?> = mapOf(
+        "title" to title,
+        "seriesSlug" to id.toString(),
+        "genres" to buildList {
+            genres.forEach { add(it.trim()) }
+            if (showTags) {
+                tags.flatMap { it.tags }
+                    .map { it.name.trim() }
+                    .sortedBy { it.lowercase(Locale.ROOT) }
+                    .forEach(::add)
+            }
+        }.filter(String::isNotEmpty).distinct(),
+        "type" to originType(includeOneshot = true),
+        "year" to year,
+        "originalLanguage" to originLanguage(),
+        "status" to status?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() },
+    )
+
+    private fun originType(includeOneshot: Boolean = false): String? = when (origin) {
+        "JP" -> "Manga"
+        "KR" -> "Manhwa"
+        "CN" -> "Manhua"
+        "EN" -> "OEL"
+        "ONESHOT" -> if (includeOneshot) "One Shot" else null
+        else -> null
+    }
+
+    private fun originLanguage(): String? = when (origin) {
+        "JP" -> "ja"
+        "KR" -> "ko"
+        "CN" -> "zh"
+        "EN" -> "en"
+        else -> null
+    }
+
     fun toSManga(baseUrl: String, showTags: Boolean = true, extraVolumeCount: Int? = null) = SManga.create().apply {
         url = id.toString()
         title = this@Manga.title
@@ -211,12 +248,7 @@ class Manga(
         author = authors?.let { list -> parseNameList(list)?.let { "\u200B$it" } }
         artist = artists?.let { list -> parseNameList(list)?.let { "\u200B\u200B$it" } }
         genre = buildList {
-            when (this@Manga.origin) {
-                "JP" -> add("Manga")
-                "KR" -> add("Manhwa")
-                "CN" -> add("Manhua")
-                "EN" -> add("OEL")
-            }
+            originType()?.let(::add)
             this@Manga.genres.forEach { add(it.trim()) }
             if (showTags) {
                 this@Manga.tags.flatMap { it.tags }
@@ -225,14 +257,12 @@ class Manga(
                     .forEach { add(it) }
             }
         }.joinToString()
-        status = when {
-            else -> when (this@Manga.status?.lowercase(Locale.ROOT)) {
-                "ongoing" -> SManga.ONGOING
-                "completed" -> SManga.COMPLETED
-                "hiatus" -> SManga.ON_HIATUS
-                "cancelled" -> SManga.CANCELLED
-                else -> SManga.UNKNOWN
-            }
+        status = when (this@Manga.status?.lowercase(Locale.ROOT)) {
+            "ongoing" -> SManga.ONGOING
+            "completed" -> SManga.COMPLETED
+            "hiatus" -> SManga.ON_HIATUS
+            "cancelled" -> SManga.CANCELLED
+            else -> SManga.UNKNOWN
         }
         description = MarkdownDescription.Builder().apply {
             rating(this@Manga.rating, votes = ratingCount?.takeIf { it > 0 })
@@ -240,7 +270,7 @@ class Manga(
             field("Chapters", chapterCount?.toString())
             field("Volumes", extraVolumeCount?.takeIf { it > 0 }?.toString())
             field("Tracked", trackedCount?.toString())
-            field("Content Rating", contentRating?.replaceFirstChar { it.uppercase() })
+            field("Content Rating", contentRating?.replaceFirstChar { it.uppercase(Locale.ROOT) })
             separator()
             markdown(
                 this@Manga.description?.replace("\r\n", "\n")
@@ -295,7 +325,28 @@ class Chapter(
     val pageCount: Int? = null,
     val source: String = "user",
     val groups: List<Group> = emptyList(),
-)
+) {
+    fun toUpload(): MangaDotUpload {
+        val names = resolveGroupNames(groups, group, scanlator)
+        val displayName = buildString {
+            val numberStr = number?.toString()?.removeSuffix(".0") ?: "0"
+            val title = name ?: ""
+            if (!title.contains(numberStr)) append("Chapter ", numberStr, ": ")
+            append(title.trim())
+        }
+        return MangaDotUpload(
+            id = id.toString(),
+            source = source,
+            isVolume = false,
+            number = number,
+            volume = volume,
+            displayName = displayName,
+            groupNames = names,
+            uploadedAtMillis = Instant.tryParse(date?.replace(" ", "T")),
+            pageCount = pageCount,
+        )
+    }
+}
 
 @Serializable
 class Volume(
@@ -311,7 +362,31 @@ class Volume(
     val source: String = "user",
     val language: String? = null,
     val groups: List<Group> = emptyList(),
-)
+) {
+    fun toUpload(): MangaDotUpload {
+        val names = resolveGroupNames(groups, group, scanlator)
+        val displayName = "Volume ${(volume ?: 0f).toString().removeSuffix(".0")}"
+        return MangaDotUpload(
+            id = id.toString(),
+            source = source,
+            isVolume = true,
+            number = null,
+            volume = volume,
+            displayName = displayName,
+            groupNames = names,
+            uploadedAtMillis = Instant.tryParse(date?.replace(" ", "T")),
+            pageCount = null,
+        )
+    }
+}
+
+internal fun resolveGroupNames(
+    groups: List<Group>,
+    group: String?,
+    scanlator: String?,
+): List<String> = groups.map { it.name.trim() }
+    .filter { it.isNotEmpty() }
+    .ifEmpty { listOfNotNull((group ?: scanlator)?.trim()?.takeIf { it.isNotEmpty() }) }
 
 @Serializable
 class ChapterUrl(

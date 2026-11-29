@@ -1,20 +1,39 @@
 package eu.kanade.tachiyomi.extension.all.mangadotnet
 
 import eu.kanade.tachiyomi.source.model.SChapter
+import eu.kanade.tachiyomi.source.model.SManga
+import eu.kanade.tachiyomi.source.model.UpdateStrategy
 import keiyoushi.lib.chapterpolicy.formatChapterLabels
+import keiyoushi.lib.selexpr.Rules
 import keiyoushi.lib.selexpr.SelExpr
+import keiyoushi.lib.selexpr.SelExprException
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertSame
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.addSingletonFactory
 import java.util.Locale
 import kotlin.time.Clock
 import kotlin.time.Instant
 
 class ChapterRulesTest {
+
+    companion object {
+        init {
+            Injekt.addSingletonFactory {
+                Json {
+                    ignoreUnknownKeys = true
+                    explicitNulls = false
+                }
+            }
+        }
+    }
 
     private val defaultLocale = Locale.getDefault()
 
@@ -28,35 +47,83 @@ class ChapterRulesTest {
         Locale.setDefault(defaultLocale)
     }
 
-    private class TestChapter : SChapter {
+    private class TestManga : SManga {
         override var url: String = ""
-        override var name: String = ""
-        override var chapter_number: Float = 0f
-        override var scanlator: String? = null
-        override var date_upload: Long = 0L
+        override var title: String = ""
+        override var artist: String? = null
+        override var author: String? = null
+        override var description: String? = null
+        override var genre: String? = null
+        override var status: Int = SManga.UNKNOWN
+        override var thumbnail_url: String? = null
+        override var initialized: Boolean = false
+        override var update_strategy: UpdateStrategy = UpdateStrategy.ALWAYS_UPDATE
         override var memo: JsonObject = JsonObject(emptyMap())
     }
 
-    private fun chapter(
-        number: Float,
+    private class TestChapter : SChapter {
+        override var url: String = ""
+        override var name: String = ""
+        override var date_upload: Long = 0L
+        override var chapter_number: Float = 0f
+        override var scanlator: String? = null
+        override var memo: JsonObject = JsonObject(emptyMap())
+    }
+
+    private fun selectChapters(
+        uploads: List<MangaDotUpload>,
+        deduplicate: Boolean,
+        rules: Rules?,
+        title: String,
+        preferredScanlators: List<String>,
+        labelTemplate: String = "",
+        now: Instant = Clock.System.now(),
+        seriesConstants: Map<String, Any?> = emptyMap(),
+    ): List<SChapter> = selectFinalChapters(
+        uploads = uploads,
+        deduplicate = deduplicate,
+        rules = rules,
+        title = title,
+        preferredScanlators = preferredScanlators,
+        labelTemplate = labelTemplate,
+        now = now,
+        seriesConstants = seriesConstants,
+        chapterFactory = ::TestChapter,
+    )
+
+    private fun upload(
+        number: Float?,
         scanlator: String?,
         id: String,
         dateUpload: Long = 0L,
-    ) = TestChapter().apply {
-        url = """{"id":"$id","source":"user","isVolume":false}"""
-        name = "Chapter $number"
-        chapter_number = number
-        this.scanlator = scanlator
-        date_upload = dateUpload
-    }
+        volume: Float? = null,
+        pageCount: Int? = null,
+        source: String = "user",
+        isVolume: Boolean = false,
+        groups: List<String> = listOfNotNull(scanlator),
+    ) = MangaDotUpload(
+        id = id,
+        source = source,
+        isVolume = isVolume,
+        number = number,
+        volume = volume,
+        displayName = if (isVolume) {
+            "Volume ${(volume ?: 0f).toString().removeSuffix(".0")}"
+        } else {
+            "Chapter ${(number ?: 0f).toString().removeSuffix(".0")}"
+        },
+        groupNames = groups,
+        uploadedAtMillis = dateUpload,
+        pageCount = pageCount,
+    )
 
     @Test
     fun `deduplicated chapters are returned`() {
-        val other = chapter(1f, "Other", "other")
-        val official = chapter(1f, "Official", "official")
+        val other = upload(1f, "Other", "other")
+        val official = upload(1f, "Official", "official")
 
-        val result = selectFinalChapters(
-            chapters = listOf(other, official),
+        val result = selectChapters(
+            uploads = listOf(other, official),
             deduplicate = true,
             rules = null,
             title = "Series",
@@ -64,111 +131,239 @@ class ChapterRulesTest {
         )
 
         assertEquals(1, result.size)
-        assertSame(official, result.single())
+        assertEquals("Official", result.single().scanlator)
     }
 
     @Test
     fun `a uniquely highest rule score wins before scanlator priority`() {
-        val official = chapter(1f, "Official", "official")
-        val unofficial = chapter(1f, "Unofficial", "unofficial")
+        val official = upload(1f, "Official", "official")
+        val unofficial = upload(1f, "Unofficial", "unofficial")
         val rules = SelExpr.compile(
             "score: scanlator == 'Unofficial' ? 10 : 0",
-            RULE_VARIABLES,
+            CHAPTER_RULE_VARIABLES,
         )
 
-        val result = selectFinalChapters(
-            chapters = listOf(official, unofficial),
+        val result = selectChapters(
+            uploads = listOf(official, unofficial),
             deduplicate = true,
             rules = rules,
             title = "Series",
             preferredScanlators = listOf("Official"),
         )
 
-        assertSame(unofficial, result.single())
+        assertEquals("Unofficial", result.single().scanlator)
     }
 
     @Test
-    fun `rule score ties fall back to preferred scanlator`() {
-        val official = chapter(1f, "Official", "official")
-        val other = chapter(1f, "Other", "other")
-        val rules = SelExpr.compile("score: number", RULE_VARIABLES)
+    fun `tied top scores break ties only among top-scoring uploads`() {
+        val lowOfficial = upload(1f, "Official", "official")
+        val tiedB = upload(1f, "Group B", "b")
+        val tiedA = upload(1f, "Group A", "a")
+        val rules = SelExpr.compile(
+            """
+                score: scanlator == 'Official' ? -500 : 100
+            """.trimIndent(),
+            CHAPTER_RULE_VARIABLES,
+        )
 
-        val result = selectFinalChapters(
-            chapters = listOf(other, official),
+        val result = selectChapters(
+            uploads = listOf(lowOfficial, tiedB, tiedA),
             deduplicate = true,
             rules = rules,
             title = "Series",
-            preferredScanlators = listOf("Official"),
+            preferredScanlators = listOf("Official", "Group A", "Group B"),
         )
 
-        assertSame(official, result.single())
+        assertEquals("Group A", result.single().scanlator)
     }
 
     @Test
-    fun `hide rules remove candidates before deduplication`() {
-        val official = chapter(1f, "Official", "official")
-        val other = chapter(1f, "Other", "other")
-        val rules = SelExpr.compile("hide: scanlator == 'Official'", RULE_VARIABLES)
+    fun `hide candidate and label rules apply even when deduplicate is false`() {
+        val hidden = upload(1f, "SnowMTL", "snow")
+        val filtered = upload(2f, "Bad", "bad", pageCount = 1)
+        val keptOfficial = upload(1f, "Official", "official", pageCount = 20)
+        val keptAlt = upload(1f, "Other", "other", pageCount = 20)
+        val rules = SelExpr.compile(
+            """
+                candidate: pages == null or pages >= 5
+                hide: scanlator == 'SnowMTL'
+                label 'Official': scanlator == 'Official'
+            """.trimIndent(),
+            CHAPTER_RULE_VARIABLES,
+        )
 
-        val result = selectFinalChapters(
-            chapters = listOf(official, other),
+        val result = selectChapters(
+            uploads = listOf(hidden, filtered, keptOfficial, keptAlt),
+            deduplicate = false,
+            rules = rules,
+            title = "Series",
+            preferredScanlators = emptyList(),
+            labelTemplate = "[{labels}]",
+        )
+
+        assertEquals(2, result.size)
+        assertEquals("Chapter 1 [Official]", result[0].name)
+        assertEquals("Chapter 1", result[1].name)
+    }
+
+    @Test
+    fun `null or empty genres from browse SManga never throw SelExprException`() {
+        val browseManga = TestManga().apply {
+            url = "42"
+            title = "Fresh Browse Entry"
+            genre = null
+            status = SManga.UNKNOWN
+        }
+        val upload = upload(1f, "Official", "official")
+        val rules = SelExpr.compile(
+            """
+                let isRomance = includes(genres, 'romance') and includes(genres, 'erotica')
+                hide: isRomance and status == 'ongoing' and type == 'Manhwa'
+                score: (year ?? 0) >= 2020 ? 10 : 0
+                score: originalLanguage == 'ko' ? 5 : 0
+                score: seriesSlug != null ? 1 : 0
+            """.trimIndent(),
+            CHAPTER_RULE_VARIABLES,
+        )
+
+        val result = selectChapters(
+            uploads = listOf(upload),
+            deduplicate = true,
+            rules = rules,
+            title = browseManga.title,
+            preferredScanlators = emptyList(),
+            seriesConstants = seriesScoringContext(browseManga),
+        )
+
+        assertEquals(1, result.size)
+        assertEquals("Official", result.single().scanlator)
+    }
+
+    @Test
+    fun `Manga dto scoringContext binds genres as a list alongside series metadata`() {
+        val manga = Manga(
+            id = 99,
+            title = "Sample Series",
+            genres = listOf("Romance", "Drama"),
+            tags = listOf(
+                TagCategory(
+                    category = "Theme",
+                    tags = listOf(TagItem(name = "Erotica")),
+                ),
+            ),
+            status = "Ongoing",
+            origin = "KR",
+            year = 2024,
+        )
+        val first = upload(1f, "First", "first")
+        val second = upload(1f, "Second", "second")
+        val rules = SelExpr.compile(
+            """
+                let hit = includes(genres, 'romance') and includes(genres, 'erotica')
+                score: hit and type == 'Manhwa' and originalLanguage == 'ko' and year == 2024 and status == 'ongoing' and seriesSlug == '99' ? (scanlator == 'Second' ? 50 : 0) : 0
+            """.trimIndent(),
+            CHAPTER_RULE_VARIABLES,
+        )
+
+        val result = selectChapters(
+            uploads = listOf(first, second),
+            deduplicate = true,
+            rules = rules,
+            title = "Sample Series",
+            preferredScanlators = listOf("First"),
+            seriesConstants = manga.scoringContext(showTags = true),
+        )
+
+        assertEquals("Second", result.single().scanlator)
+    }
+
+    @Test
+    fun `volume metadata distinguishes volume-local fullExists from fullExistsAnyVolume`() {
+        val fullVol1 = upload(10f, "Group A", "full-v1", volume = 1f)
+        val partVol2 = upload(10.1f, "Group B", "part-v2", volume = 2f)
+        val rules = SelExpr.compile(
+            """
+                score: 0
+                label 'Local': fullExists
+                label 'CrossVol': not fullExists and fullExistsAnyVolume
+            """.trimIndent(),
+            CHAPTER_RULE_VARIABLES,
+        )
+
+        val result = selectChapters(
+            uploads = listOf(fullVol1, partVol2),
+            deduplicate = false,
+            rules = rules,
+            title = "Series",
+            preferredScanlators = emptyList(),
+            labelTemplate = "[{labels}]",
+        )
+
+        assertEquals("Chapter 10 [Local]", result[0].name)
+        assertEquals("Chapter 10.1 [CrossVol]", result[1].name)
+    }
+
+    @Test
+    fun `multi-group chapters support hasGroup exact groupRank and bullet display`() {
+        val collab = Chapter(
+            id = 1,
+            number = 1f,
+            name = "Start",
+            groups = listOf(Group(1, "Alpha Scans"), Group(2, "Beta Team")),
+        ).toUpload()
+        val falsePrefix = Chapter(
+            id = 2,
+            number = 1f,
+            name = "Start",
+            scanlator = "Alpha Scans Extended",
+        ).toUpload()
+        val rules = SelExpr.compile(
+            """
+                score: hasGroup(group, 'Alpha') and groupRank == 0 ? 10 : 0
+            """.trimIndent(),
+            CHAPTER_RULE_VARIABLES,
+        )
+
+        val result = selectChapters(
+            uploads = listOf(falsePrefix, collab),
             deduplicate = true,
             rules = rules,
             title = "Series",
-            preferredScanlators = listOf("Official"),
+            preferredScanlators = listOf("Alpha Scans"),
         )
 
-        assertSame(other, result.single())
+        assertEquals("Alpha Scans • Beta Team", result.single().scanlator)
     }
 
     @Test
     fun `hide rules use shared bucket facts`() {
-        val full = chapter(10f, "Official", "full")
-        val part = chapter(10.1f, "Official", "part")
+        val full = upload(10f, "Official", "full", volume = 1f)
+        val part = upload(10.1f, "Official", "part", volume = 1f)
         val rules = SelExpr.compile(
             "hide: isDecimal and fullSameGroup and fullExistsAnyVolume",
-            RULE_VARIABLES,
+            CHAPTER_RULE_VARIABLES,
         )
 
-        val result = selectFinalChapters(
-            chapters = listOf(full, part),
+        val result = selectChapters(
+            uploads = listOf(full, part),
             deduplicate = true,
             rules = rules,
             title = "Series",
             preferredScanlators = listOf("Official"),
         )
 
-        assertSame(full, result.single())
-    }
-
-    @Test
-    fun `series constants are specialized once per selection`() {
-        val official = chapter(1f, "Official", "official")
-        val unofficial = chapter(1f, "Unofficial", "unofficial")
-        val rules = SelExpr.compile(
-            "score: title == 'Target' and scanlator in preferredScanlators ? 10 : 0",
-            RULE_VARIABLES,
-        )
-
-        val result = selectFinalChapters(
-            chapters = listOf(official, unofficial),
-            deduplicate = true,
-            rules = rules,
-            title = "Target",
-            preferredScanlators = listOf("Unofficial"),
-        )
-
-        assertSame(unofficial, result.single())
+        assertEquals(1, result.size)
+        assertEquals("Chapter 10", result.single().name)
     }
 
     @Test
     fun `scanlator placeholders are applied to the deduplicated result`() {
-        val official = chapter(1f, "Official", "official")
-        val other = chapter(1f, "Other", "other")
-        val withoutScanlator = chapter(2f, null, "without-scanlator")
+        val official = upload(1f, "Official", "official")
+        val other = upload(1f, "Other", "other")
+        val withoutScanlator = upload(2f, null, "without-scanlator")
 
-        val result = selectFinalChapters(
-            chapters = listOf(official, other, withoutScanlator),
+        val result = selectChapters(
+            uploads = listOf(official, other, withoutScanlator),
             deduplicate = true,
             rules = null,
             title = "Series",
@@ -180,55 +375,14 @@ class ChapterRulesTest {
     }
 
     @Test
-    fun `hidden snow mtl is removed and the highest score wins`() {
-        val snow = chapter(1f, "SnowMTL", "snow")
-        val official = chapter(1f, "Official", "official")
-        val random = chapter(1f, "Random", "random")
-        val rules = SelExpr.compile(
-            """
-                hide: scanlator == 'SnowMTL'
-                score: scanlator == 'Official' ? 2000 : (scanlator == 'Random' ? 100 : 0)
-            """.trimIndent(),
-            RULE_VARIABLES,
-        )
-
-        val result = selectFinalChapters(
-            chapters = listOf(snow, official, random),
-            deduplicate = true,
-            rules = rules,
-            title = "Series",
-            preferredScanlators = emptyList(),
-        )
-
-        assertSame(official, result.single())
-    }
-
-    @Test
-    fun `equal scores use the preferred scanlator`() {
-        val groupA = chapter(2f, "Group A", "group-a")
-        val groupB = chapter(2f, "Group B", "group-b")
-        val rules = SelExpr.compile("score: 500", RULE_VARIABLES)
-
-        val result = selectFinalChapters(
-            chapters = listOf(groupB, groupA),
-            deduplicate = true,
-            rules = rules,
-            title = "Series",
-            preferredScanlators = listOf("Group A"),
-        )
-
-        assertSame(groupA, result.single())
-    }
-
-    @Test
     fun `fractional age distinguishes a day zero speedscan`() {
         val now = Clock.System.now()
-        val unvetted = chapter(3f, "Speedscan", "speedscan", now.toEpochMilliseconds() - 21_600_000L)
-        val vetted = chapter(3f, "Vetted", "vetted", now.toEpochMilliseconds() - 129_600_000L)
-        val rules = SelExpr.compile("score: ageDays < 1 ? -10 : 10", RULE_VARIABLES)
+        val unvetted = upload(3f, "Speedscan", "speedscan", now.toEpochMilliseconds() - 21_600_000L)
+        val vetted = upload(3f, "Vetted", "vetted", now.toEpochMilliseconds() - 129_600_000L)
+        val rules = SelExpr.compile("score: ageDays < 1 ? -10 : 10", CHAPTER_RULE_VARIABLES)
 
-        val result = selectFinalChapters(
-            chapters = listOf(unvetted, vetted),
+        val result = selectChapters(
+            uploads = listOf(unvetted, vetted),
             deduplicate = true,
             rules = rules,
             title = "Series",
@@ -236,73 +390,27 @@ class ChapterRulesTest {
             now = now,
         )
 
-        assertSame(vetted, result.single())
+        assertEquals("Vetted", result.single().scanlator)
     }
 
     @Test
-    fun `ordinary comments are inert`() {
-        val rules = SelExpr.compile(
-            """
-                // This is an ordinary comment.
-                /* This is another ordinary comment. */
-                score: number
-            """.trimIndent(),
-            RULE_VARIABLES,
-        )
-
-        assertTrue("number" in rules.variables)
+    fun `typed variables reject type errors at compile time`() {
+        assertThrows(SelExprException::class.java) {
+            SelExpr.compile("score: group", CHAPTER_RULE_VARIABLES)
+        }
+        assertThrows(SelExprException::class.java) {
+            SelExpr.compile("score: genres", CHAPTER_RULE_VARIABLES)
+        }
+        assertThrows(SelExprException::class.java) {
+            SelExpr.compile("score: isAlt", CHAPTER_RULE_VARIABLES)
+        }
+        assertThrows(SelExprException::class.java) {
+            SelExpr.compile("hide: pages", CHAPTER_RULE_VARIABLES)
+        }
     }
 
     @Test
-    fun `label templates decorate the kept chapters`() {
-        val now = Instant.parse("2024-01-01T00:00:00Z")
-        val rules = SelExpr.compile(
-            """
-                label 'Official': scanlator == 'Official'
-                label 'Stale': ageDays != null and ageDays > 30
-                score: 1
-            """.trimIndent(),
-            RULE_VARIABLES,
-        )
-        val fresh = chapter(1f, "Official", "official", dateUpload = now.toEpochMilliseconds() - 60_000L)
-        val stale = chapter(2f, "Other", "other", dateUpload = now.toEpochMilliseconds() - 90L * 86_400_000L)
-
-        val result = selectFinalChapters(
-            chapters = listOf(fresh, stale),
-            deduplicate = true,
-            rules = rules,
-            title = "Series",
-            preferredScanlators = emptyList(),
-            labelTemplate = "[{labels}]",
-            now = now,
-        )
-
-        assertEquals("Chapter 1.0 [Official]", fresh.name)
-        assertEquals("Chapter 2.0 [Stale]", stale.name)
-        assertEquals(2, result.size)
-    }
-
-    @Test
-    fun `blank or empty label templates leave titles untouched`() {
-        val now = Instant.parse("2024-01-01T00:00:00Z")
-        val rules = SelExpr.compile("label 'Official': scanlator == 'Official'\nscore: 1", RULE_VARIABLES)
-        val fresh = chapter(1f, "Official", "official", dateUpload = now.toEpochMilliseconds())
-
-        selectFinalChapters(
-            chapters = listOf(fresh),
-            deduplicate = true,
-            rules = rules,
-            title = "Series",
-            preferredScanlators = emptyList(),
-            labelTemplate = "  ",
-            now = now,
-        )
-
-        assertEquals("Chapter 1.0", fresh.name)
-    }
-
-    @Test
-    fun `format chapter labels applies the template with all matched labels`() {
+    fun `format chapter labels applies template and handles blanks`() {
         assertEquals(
             "[Official Partial]",
             formatChapterLabels("[{labels}]", listOf("Official", "Partial")),
@@ -312,79 +420,21 @@ class ChapterRulesTest {
     }
 
     @Test
-    fun `group pages and partial aliases are bound for rules`() {
-        val slow = chapter(1f, "Slow Scans", "slow")
-        val fast = chapter(1f, "Fast", "fast")
-        val rules = SelExpr.compile(
-            "hide: partial\n" +
-                "score: group == 'Slow Scans' ? 5 : 0\n" +
-                "score: pages == null ? 0 : 2",
-            RULE_VARIABLES,
-        )
+    fun `volumes stay unmerged when deduplicating chapters`() {
+        val vol1 = Volume(id = 10, volume = 1f, scanlator = "Official").toUpload()
+        val vol2 = Volume(id = 11, volume = 2f, scanlator = "Official").toUpload()
 
-        val result = selectFinalChapters(
-            chapters = listOf(fast, slow),
+        val result = selectChapters(
+            uploads = listOf(vol1, vol2),
             deduplicate = true,
-            rules = rules,
+            rules = null,
             title = "Series",
-            // Fast outranks Slow in the fallback priority, so only the
-            // group-alias score can make Slow win — proving the alias is bound.
-            preferredScanlators = listOf("Fast"),
+            preferredScanlators = emptyList(),
         )
 
-        assertSame(slow, result.single())
-    }
-
-    @Test
-    fun `chapter name groupRank and series constants bind for rules`() {
-        val priority = chapter(1f, "Priority Scans", "prio")
-        val other = chapter(1f, "Other Scans", "other")
-        val rules = SelExpr.compile(
-            "score: groupRank == 0 ? 5 : 0\n" +
-                "score: chapter != null and includes(chapter, 'Chapter 1') ? 1 : 0\n" +
-                "score: status == 'ongoing' ? 2 : 0\n" +
-                "score: genres != null and includes(genres, 'Action') ? 1 : 0",
-            RULE_VARIABLES,
-        )
-
-        val result = selectFinalChapters(
-            chapters = listOf(other, priority),
-            deduplicate = true,
-            rules = rules,
-            title = "Series",
-            preferredScanlators = listOf("Priority Scans"),
-            seriesConstants = mapOf(
-                "status" to "ongoing",
-                "genres" to "Action, Adventure",
-            ),
-        )
-
-        // groupRank 0 (priority list) + chapter name + status + genres all fire
-        // for the Priority Scans upload only.
-        assertSame(priority, result.single())
-    }
-
-    @Test
-    fun `ported toonkotsu stubs stay null instead of throwing`() {
-        val upload = chapter(1f, "Some Scans", "some")
-        val rules = SelExpr.compile(
-            "candidate: true\n" +
-                "score: (size ?? 0) + (width ?? 0) + (likes ?? 0) + (volume ?? 0)\n" +
-                "hide: isAlt\n" +
-                "label 'Alt': isAlt\n" +
-                "score: slug == null ? 1 : 0",
-            RULE_VARIABLES,
-        )
-
-        val result = selectFinalChapters(
-            chapters = listOf(upload),
-            deduplicate = true,
-            rules = rules,
-            title = "Series",
-            preferredScanlators = listOf("Some Scans"),
-        )
-
-        assertEquals(1, result.size)
-        assertTrue(result.contains(upload))
+        assertEquals(2, result.size)
+        assertFalse(result[0].url == result[1].url)
+        assertTrue(result[0].name == "Volume 1")
+        assertTrue(result[1].name == "Volume 2")
     }
 }
