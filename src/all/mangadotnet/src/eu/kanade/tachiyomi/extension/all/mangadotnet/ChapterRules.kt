@@ -5,6 +5,7 @@ import eu.kanade.tachiyomi.source.model.SManga
 import keiyoushi.lib.chapterpolicy.ChapterAdapter
 import keiyoushi.lib.chapterpolicy.ChapterPolicy
 import keiyoushi.lib.chapterpolicy.ChapterSelection
+import keiyoushi.lib.chapterpolicy.STANDARD_CHAPTER_RULE_VARIABLES
 import keiyoushi.lib.chapterpolicy.formatChapterLabels
 import keiyoushi.lib.selexpr.Rules
 import keiyoushi.lib.selexpr.VariableType
@@ -17,42 +18,7 @@ internal const val DEFAULT_PREFERRED_SCANLATORS =
         "MangaDex, K Manga, KManga, Manga UP, MangaUP, Seven Seas Entertainment, Emaqi, " +
         "INKR, Kodansha USA, Kodansha Comics, Kadokawa, MangaPlaza, Comikey"
 
-internal val CHAPTER_RULE_VARIABLES: Map<String, VariableType> = mapOf(
-    "scanlator" to VariableType.STRING,
-    "group" to VariableType.STRING,
-    "slug" to VariableType.STRING,
-    "source" to VariableType.STRING,
-    "partial" to VariableType.BOOLEAN,
-    "isAlt" to VariableType.BOOLEAN,
-    "size" to VariableType.NUMBER,
-    "pages" to VariableType.NUMBER,
-    "width" to VariableType.NUMBER,
-    "number" to VariableType.NUMBER,
-    "volume" to VariableType.NUMBER,
-    "ageDays" to VariableType.NUMBER,
-    "likes" to VariableType.NUMBER,
-    "chapter" to VariableType.STRING,
-    "title" to VariableType.STRING,
-    "seriesSlug" to VariableType.STRING,
-    "genres" to VariableType.LIST,
-    "year" to VariableType.NUMBER,
-    "type" to VariableType.STRING,
-    "originalLanguage" to VariableType.STRING,
-    "status" to VariableType.STRING,
-    "preferredSources" to VariableType.LIST,
-    "preferredGroups" to VariableType.LIST,
-    "preferredScanlators" to VariableType.LIST,
-    "sourceRank" to VariableType.NUMBER,
-    "groupRank" to VariableType.NUMBER,
-    "isDecimal" to VariableType.BOOLEAN,
-    "parts" to VariableType.NUMBER,
-    "fullExists" to VariableType.BOOLEAN,
-    "fullSameGroup" to VariableType.BOOLEAN,
-    "fullExistsAnyVolume" to VariableType.BOOLEAN,
-    "fullPages" to VariableType.NUMBER,
-    "decimalPagesSum" to VariableType.NUMBER,
-    "isCleanBody" to VariableType.BOOLEAN,
-)
+internal val CHAPTER_RULE_VARIABLES: Map<String, VariableType> = STANDARD_CHAPTER_RULE_VARIABLES
 
 private val DEFAULT_SERIES_CONSTANTS: Map<String, Any?> = mapOf(
     "genres" to emptyList<String>(),
@@ -216,11 +182,13 @@ private fun deduplicateUploads(
     }
 }
 
+private fun Float.toCleanDouble(): Double = toString().toDouble()
+
 private fun chapterAdapter(
     groupRank: (MangaDotUpload) -> Int?,
 ): ChapterAdapter<MangaDotUpload> = ChapterAdapter(
     id = { "${it.isVolume}:${it.source}:${it.id}" },
-    number = { it.number?.toDouble() },
+    number = { it.number?.toCleanDouble() },
     volume = { it.volumeKey },
     group = { it.groupExpressionValue },
     pages = { it.pageCount },
@@ -231,8 +199,8 @@ private fun chapterAdapter(
         bind("group", upload.groupExpressionValue)
         bind("source", upload.source)
         bind("chapter", upload.displayName)
-        bind("number", upload.number?.toDouble())
-        bind("volume", upload.volume?.toDouble())
+        bind("number", upload.number?.toCleanDouble())
+        bind("volume", upload.volume?.toCleanDouble())
         bind("pages", upload.pageCount)
         bind("partial", false)
         bind("groupRank", groupRank(upload))

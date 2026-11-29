@@ -306,6 +306,7 @@ abstract class Toonkotsu :
         uploadedAtMillis = { it.uploadedAt },
         bindFields = { upload, bind ->
             bind("group", upload.groupName)
+            bind("scanlator", upload.groupName)
             bind("slug", upload.groupSlug)
             bind("source", upload.sourceCode)
             bind("partial", upload.partial)
@@ -319,6 +320,8 @@ abstract class Toonkotsu :
             bind("sourceRank", sourceRank(upload))
             bind("groupRank", groupRank(upload))
         },
+        sizeMb = { it.mb },
+        widthPx = { it.pixelWidth },
     )
 
     private fun chapterRules(): Rules? = preferences.getString(PREF_CHAPTER_RULES, DEFAULT_CHAPTER_RULES)
@@ -333,6 +336,7 @@ abstract class Toonkotsu :
         putAll(series.scoringContext(showSpoilerTags))
         put("preferredSources", preferredSources)
         put("preferredGroups", preferredGroups)
+        put("preferredScanlators", preferredGroups)
     }
 
     private suspend fun fetchLikes(seriesId: Long): Map<String, Int> {
@@ -454,11 +458,12 @@ abstract class Toonkotsu :
             dialogTitle = "Chapter scoring rules"
             dialogMessage = """
                 Available values:
-                Uploads: group, slug, source, partial, isAlt, size, pages, width, number, volume, ageDays, likes, chapter
+                Uploads: group, scanlator, slug, source, partial, isAlt, size, pages, width, number, volume, ageDays, likes, chapter
                 Series: title, seriesSlug, genres, year, type, originalLanguage, status
-                Preferences: preferredSources, preferredGroups
+                Series baselines: seriesChapterCount, seriesMedianPages, seriesMedianWidth, seriesMedianMbPerPage
+                Preferences: preferredSources, preferredGroups, preferredScanlators
                 Ranks: sourceRank, groupRank (0-based when matched, null otherwise)
-                Bucket facts: isDecimal, parts, fullExists, fullSameGroup, fullExistsAnyVolume, fullPages, decimalPagesSum, isCleanBody
+                Bucket facts: isDecimal, parts, bucketParts, fullExists, fullSameGroup, fullExistsAnyVolume, fullPages, fullSameGroupPages, decimalPagesSum, isCleanBody, sameNumberCount, sameNumberGroups, hasPrevChapter, hasNextChapter
             """.trimIndent()
             setDefaultValue(DEFAULT_CHAPTER_RULES)
             setOnBindEditTextListener { editText ->

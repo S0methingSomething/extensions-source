@@ -1,16 +1,20 @@
 package keiyoushi.lib.selexpr
 
+import java.math.BigDecimal
 import java.text.Normalizer
 import java.util.Collections
 import java.util.LinkedHashMap
 import java.util.Locale
 import java.util.regex.PatternSyntaxException
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.exp
+import kotlin.math.floor
 import kotlin.math.ln
 import kotlin.math.ln1p
 import kotlin.math.log10
 import kotlin.math.pow
+import kotlin.math.round
 import kotlin.math.sqrt
 import kotlin.math.tanh
 
@@ -29,14 +33,14 @@ internal object Values {
         is Double -> value
         is Int -> value.toDouble()
         is Long -> value.toDouble()
-        is Float -> value.toDouble()
+        is Float -> value.toString().toDouble()
         is Boolean -> if (value) 1.0 else 0.0
         is String -> value.toDoubleOrNull() ?: throw SelExprException("'$value' is not a number")
         else -> throw SelExprException("'$value' is not a number")
     }
 
     fun valuesEqual(left: Any?, right: Any?): Boolean = when {
-        left is Number && right is Number -> left.toDouble() == right.toDouble()
+        left is Number && right is Number -> asNumber(left) == asNumber(right)
         left is Boolean && right is Boolean -> left == right
         else -> left == right
     }
@@ -89,7 +93,7 @@ internal object Values {
                     if (!latinBase) append(character)
                 } else {
                     append(character)
-                    latinBase = isLatinLetter(character)
+                    latinBase = Character.UnicodeScript.of(character.code) == Character.UnicodeScript.LATIN
                 }
             }
         }
@@ -162,9 +166,72 @@ internal object Values {
             val pattern = arguments.getOrNull(1) as? String ?: return false
             compileRegex(pattern).containsMatchIn(value)
         }
+        "len" -> when (val value = arguments.getOrNull(0)) {
+            is String -> value.length.toDouble()
+            is List<*> -> value.size.toDouble()
+            else -> 0.0
+        }
+        "empty" -> when (val value = arguments.getOrNull(0)) {
+            null -> true
+            is String -> value.isBlank()
+            is List<*> -> value.isEmpty()
+            else -> false
+        }
+        "coalesce" -> arguments.firstOrNull { it != null && !(it is Number && it.toDouble().isNaN()) }
+        "norm" -> normalize(arguments.getOrNull(0) as? String)
+        "hasWord" -> {
+            val needles = needleValues(arguments)
+            when (val haystack = arguments.getOrNull(0)) {
+                is String -> needles.any { hasWord(haystack, it) }
+                is List<*> -> haystack.any { item -> item is String && needles.any { hasWord(item, it) } }
+                else -> false
+            }
+        }
+        "hasGroup" -> {
+            val needleSet = needleValues(arguments).flatMapTo(HashSet()) { canonicalGroupVariants(it) }
+            if (needleSet.isEmpty()) {
+                false
+            } else {
+                when (val haystack = arguments.getOrNull(0)) {
+                    is String -> hasGroupMatches(haystack, needleSet)
+                    is List<*> -> haystack.any { item -> item is String && hasGroupMatches(item, needleSet) }
+                    else -> false
+                }
+            }
+        }
+        "hasCompact" -> {
+            val needles = needleValues(arguments).mapNotNull { compactText(it)?.takeIf(String::isNotEmpty) }
+            if (needles.isEmpty()) {
+                false
+            } else {
+                when (val haystack = arguments.getOrNull(0)) {
+                    is String -> compactText(haystack)?.let { compact -> needles.any { it in compact } } == true
+                    is List<*> -> haystack.any { item ->
+                        item is String && compactText(item)?.let { compact -> needles.any { it in compact } } == true
+                    }
+                    else -> false
+                }
+            }
+        }
+        else -> numericCall(name, arguments)
+    }
+
+    private fun numericCall(name: String, arguments: List<Any?>): Any? = when (name) {
         "min" -> numericCollection(arguments, ::minOf)
         "max" -> numericCollection(arguments, ::maxOf)
         "abs" -> arguments.getOrNull(0)?.let { abs(asNumber(it)) }
+        "floor" -> arguments.getOrNull(0)?.let { finite(floor(asNumber(it))) }
+        "ceil" -> arguments.getOrNull(0)?.let { finite(ceil(asNumber(it))) }
+        "round" -> arguments.getOrNull(0)?.let { finite(round(asNumber(it))) }
+        "frac" -> arguments.getOrNull(0)?.let {
+            val number = asNumber(it)
+            if (number.isNaN() || number.isInfinite()) {
+                null
+            } else {
+                val decimal = BigDecimal.valueOf(number)
+                decimal.subtract(decimal.divideToIntegralValue(BigDecimal.ONE)).abs().toDouble()
+            }
+        }
         "clamp" -> {
             val value = arguments.getOrNull(0)
             val lower = arguments.getOrNull(1)
@@ -210,11 +277,7 @@ internal object Values {
         "pow" -> {
             val base = arguments.getOrNull(0)
             val exponent = arguments.getOrNull(1)
-            if (base == null || exponent == null) {
-                null
-            } else {
-                finite(asNumber(base).pow(asNumber(exponent)))
-            }
+            if (base == null || exponent == null) null else finite(asNumber(base).pow(asNumber(exponent)))
         }
         "tanh" -> arguments.getOrNull(0)?.let { finite(tanh(asNumber(it))) }
         "log1p" -> arguments.getOrNull(0)?.let {
@@ -227,24 +290,18 @@ internal object Values {
         }
         "softplus" -> arguments.getOrNull(0)?.let {
             val number = asNumber(it)
-            if (number.isNaN()) {
-                null
-            } else {
-                finite(maxOf(number, 0.0) + ln1p(exp(-abs(number))))
-            }
-        }
-        "coalesce" -> arguments.firstOrNull { it != null && !(it is Number && it.toDouble().isNaN()) }
-        "norm" -> normalize(arguments.getOrNull(0) as? String)
-        "hasWord" -> {
-            val haystack = arguments.getOrNull(0) as? String
-            needleValues(arguments).any { hasWord(haystack, it) }
-        }
-        "hasGroup" -> {
-            val haystack = arguments.getOrNull(0) as? String
-            val needleSet = needleValues(arguments).flatMapTo(HashSet()) { canonicalGroupVariants(it) }
-            if (haystack == null || needleSet.isEmpty()) false else hasGroupMatches(haystack, needleSet)
+            if (number.isNaN()) null else finite(maxOf(number, 0.0) + ln1p(exp(-abs(number))))
         }
         else -> throw SelExprException("Unknown function '$name'")
+    }
+
+    private fun compactText(value: String?): String? {
+        val normalized = normalize(value) ?: return null
+        return buildString(normalized.length) {
+            normalized.forEach { character ->
+                if (character.isLetterOrDigit() || isCombiningMark(character)) append(character)
+            }
+        }
     }
 
     fun sigmoid(value: Double, midpoint: Double, steepness: Double): Double {
@@ -316,7 +373,7 @@ internal object Values {
      */
     fun canonicalGroupVariants(value: String): Set<String> = buildSet {
         canonicalGroup(value)?.takeIf { it.isNotEmpty() }?.let(::add)
-        splitCollaborations(value).forEach { part ->
+        value.split(*COLLABORATION_SEPARATORS).forEach { part ->
             canonicalGroup(part)?.takeIf { it.isNotEmpty() }?.let(::add)
         }
     }
@@ -324,13 +381,11 @@ internal object Values {
     /** True when any collaboration part of the haystack canonicalizes into the needle set. */
     fun hasGroupMatches(haystack: String, canonicalNeedles: Set<String>): Boolean {
         if (canonicalNeedles.isEmpty()) return false
-        return splitCollaborations(haystack).any { part ->
+        return haystack.split(*COLLABORATION_SEPARATORS).any { part ->
             val canonical = canonicalGroup(part).orEmpty()
             canonical.isNotEmpty() && canonical in canonicalNeedles
         }
     }
-
-    private fun splitCollaborations(value: String): List<String> = value.split(*COLLABORATION_SEPARATORS)
 
     /** String needles from the matcher arguments, flattening list values. */
     private fun needleValues(arguments: List<Any?>): List<String> = arguments.drop(1).flatMap { needle ->
@@ -396,11 +451,6 @@ internal object Values {
             type == Character.COMBINING_SPACING_MARK.toInt() ||
             type == Character.ENCLOSING_MARK.toInt()
     }
-
-    private fun isLatinLetter(character: Char): Boolean = Character.UnicodeScript.of(character.code) == Character.UnicodeScript.LATIN
-
-    // Latin letters with no decomposition mapping (NFKD leaves them intact) and
-    // quote glyphs that would otherwise survive normalization verbatim.
 
     private fun isSeparator(character: Char): Boolean {
         // '_' (connector) and '.' (other punctuation) divide group names.

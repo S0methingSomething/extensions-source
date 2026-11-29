@@ -191,10 +191,15 @@ semantics; **`NaN` and `null` are falsy**; numbers: non-zero truthy.
 | Function | Args | Result | Notes |
 |---|---|---|---|
 | `includes(haystack, needle, …)` | String or List<String>, 1+ strings-or-lists | Boolean | Case-insensitive contains. Needles may be string literals, array literals, or let-bound lists — list needles are flattened into the compile-time matcher. List haystack: true if any item contains any needle. Null haystack → false. |
-| `hasWord(haystack, word, …)` | String, 1+ strings-or-lists | Boolean | Word-level match: both sides normalized, haystack padded with spaces, needles normalized and padded; matches if padded needle appears. List needles flatten into the compile-time matcher. |
-| `hasGroup(haystack, group, …)` | String, 1+ strings-or-lists | Boolean | Deterministic group-name identity (no fuzzy matching): haystack split on collaboration separators (`&`, `/`, `,`, `+`, `×`, `\|`, `;`); each part and needle canonicalized (normalize → drop apostrophes → tokenize → strip trailing generic scan suffixes while >1 token → join → strip attached suffix if a non-empty prefix remains, e.g. `flamescans`→`flame`, `s2scans`→`s2`, `s2manga` stays). Literal needles precompute a canonical set at compile time (O(1) membership); list needles flatten too. |
+| `hasWord(haystack, word, …)` | String or List<String>, 1+ strings-or-lists | Boolean | Word-level match: both sides normalized, haystack padded with spaces, needles normalized and padded; matches if padded needle appears. List needles flatten into the compile-time matcher; list haystack matches if any element matches. |
+| `hasGroup(haystack, group, …)` | String or List<String>, 1+ strings-or-lists | Boolean | Deterministic group-name identity (no fuzzy matching): haystack split on collaboration separators (`&`, `/`, `,`, `+`, `×`, `\|`, `;`); each part and needle canonicalized (normalize → drop apostrophes → tokenize → strip trailing generic scan suffixes while >1 token → join → strip attached suffix if a non-empty prefix remains, e.g. `flamescans`→`flame`, `s2scans`→`s2`, `s2manga` stays). Literal needles precompute a canonical set at compile time (O(1) membership); list needles flatten too; list haystack matches if any element matches. |
+| `hasCompact(haystack, needle, …)` | String or List<String>, 1+ strings-or-lists | Boolean | Punctuation/whitespace-collapsed substring match (e.g. `Yen-Press!` matches `'yenpress'`, `Long-Strip` matches `'longstrip'`). List needles flatten; list haystack matches if any element matches. |
 | `matches(value, '/re/flags')` | String, String | Boolean | Regex `containsMatchIn`. Pattern precompiled at parse time. |
 | `norm(x)` | String? | String | Normalization (below). |
+| `len(x)` | String, List, or Number? | Number | String character count, list size, or 0 for `null`/missing. |
+| `empty(x)` | Any? | Boolean | `true` for `null`, blank strings (`trim().isEmpty()`), empty lists, or `NaN`. |
+| `floor(x)` / `ceil(x)` / `round(x)` | Number | Number | Finite integer rounding (`null` if input is `null` or non-finite). |
+| `frac(x)` | Number | Number | Exact unsigned decimal fractional part via `BigDecimal` (`frac(12.10)` → `0.1`, `frac(-12.25)` → `0.25`, `frac(12.0)` → `0.0`). Avoids binary float stringification drift. |
 | `min(a, b, …)` / `max(a, b, …)` | 1+ numerics (or a list) | Number | NaN-skipping in interval analysis. |
 | `abs(x)` | Number | Number | |
 | `clamp(x, lo, hi)` | 3 numbers | Number | |
@@ -268,7 +273,8 @@ declared below — otherwise compile fails with
 | `preferredScanlators` | n/a | *Preferred scanlators* list (defaults to official publishers) |
 | `genres`, `status` | series scoring constants | typed `List<String>` (`genres` + sorted tags) and `"ongoing"`/`"completed"`/`"hiatus"`/`"cancelled"` (or `null`) |
 | `type`, `year`, `originalLanguage`, `seriesSlug` | series scoring constants | from series metadata (`"Manga"`/`"Manhwa"`/`"Manhua"`/`"OEL"`/`"One Shot"`, `year`, `"ja"`/`"ko"`/`"zh"`/`"en"`, slug; `null` when absent) |
-| Bucket facts (`isDecimal`, `parts`, `fullExists`, `fullSameGroup`, `fullExistsAnyVolume`, `fullPages`, `decimalPagesSum`, `isCleanBody`) | yes | yes (per-volume and per-group bucketed via `volume` and `group`) |
+| Bucket facts (`isDecimal`, `parts`, `bucketParts`, `fullExists`, `fullSameGroup`, `fullExistsAnyVolume`, `fullPages`, `fullSameGroupPages`, `decimalPagesSum`, `isCleanBody`, `sameNumberCount`, `sameNumberGroups`, `hasPrevChapter`, `hasNextChapter`) | yes | yes (per-volume and per-group bucketed via `volume` and `group`) |
+| Series baselines (`seriesChapterCount`, `seriesMedianPages`, `seriesMedianWidth`, `seriesMedianMbPerPage`) | yes (`seriesMedianWidth`/`seriesMedianMbPerPage` populated when `width`/`size` exist) | `seriesChapterCount`, `seriesMedianPages` populated (`seriesMedianWidth`, `seriesMedianMbPerPage` `null`) |
 
 **Porting notes:**
 

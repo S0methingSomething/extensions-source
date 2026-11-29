@@ -149,4 +149,88 @@ class BucketIndexTest {
         // without flaking on busy CI machines.
         assertTrue("bucket facts took ${elapsedNanos / 1_000_000}ms", elapsedNanos < 500_000_000L)
     }
+
+    @Test
+    fun `bucketParts fullSameGroupPages sameNumber and neighbor flags track bucket topology`() {
+        val ch9 = Chapter(9.0, "1", "Group A", 20)
+        val ch10A = Chapter(10.0, "1", "Group A", 22)
+        val ch10B = Chapter(10.0, "1", "Group B", 30)
+        val ch10p1A = Chapter(10.1, "1", "Group A", 10)
+        val ch10p2B = Chapter(10.2, "1", "Group B", 12)
+        val ch11 = Chapter(11.0, "1", "Group A", 18)
+        val bucketIndex = index(listOf(ch9, ch10A, ch10B, ch10p1A, ch10p2B, ch11))
+
+        val facts10A = bucketIndex.facts(ch10A)
+        assertEquals(2, facts10A.bucketParts)
+        assertEquals(22, facts10A.fullSameGroupPages)
+        assertEquals(30, facts10A.fullPages)
+        assertEquals(2, facts10A.sameNumberCount)
+        assertEquals(2, facts10A.sameNumberGroups)
+        assertTrue(facts10A.hasPrevChapter)
+        assertTrue(facts10A.hasNextChapter)
+
+        val facts10p1A = bucketIndex.facts(ch10p1A)
+        assertEquals(2, facts10p1A.bucketParts)
+        assertEquals(1, facts10p1A.parts)
+        assertEquals(22, facts10p1A.fullSameGroupPages)
+        assertEquals(1, facts10p1A.sameNumberCount)
+        assertEquals(1, facts10p1A.sameNumberGroups)
+
+        val facts9 = bucketIndex.facts(ch9)
+        assertFalse(facts9.hasPrevChapter)
+        assertTrue(facts9.hasNextChapter)
+    }
+
+    @Test
+    fun `volume isolation and group deduplication track edge cases accurately`() {
+        val v1Full = Chapter(10.0, "1", "Group A", 20)
+        val v1Dec = Chapter(10.1, "1", "Group B", 10)
+        val v2Full1 = Chapter(10.0, "2", "Group A", 18)
+        val v2Full2 = Chapter(10.0, "2", "Group A", 25)
+        val v2Partial = Chapter(10.0, "2", "Group C", 40, partial = true)
+        val v2Dec1 = Chapter(10.1, "2", "group a", 8)
+        val v2Dec2 = Chapter(10.2, "2", "  Group A  ", 9)
+        val v2Collab = Chapter(10.3, "2", "Group A & Group D", 7)
+        val v2SameA = Chapter(10.5, "2", "Group A", 11)
+        val v2SameB = Chapter(10.5, "2", "  group a ", 12)
+        val v2SameBlank = Chapter(10.5, "2", "   ", 13)
+        val gapCh13 = Chapter(13.0, "2", "Group A", 15)
+
+        val bucketIndex = index(
+            listOf(v1Full, v1Dec, v2Full1, v2Full2, v2Partial, v2Dec1, v2Dec2, v2Collab, v2SameA, v2SameB, v2SameBlank, gapCh13),
+        )
+
+        // Volume 1 has only 10.1 -> bucketParts=1, while Volume 2 has 10.1/10.2/10.3/10.5 -> bucketParts=4.
+        val v1Facts = bucketIndex.facts(v1Full)
+        assertEquals(1, v1Facts.bucketParts)
+        assertEquals(20, v1Facts.fullSameGroupPages)
+        assertFalse(v1Facts.hasPrevChapter)
+        assertFalse(v1Facts.hasNextChapter)
+
+        // Same-group full picks max non-partial pages (25), ignoring partial full from Group C.
+        val v2Dec1Facts = bucketIndex.facts(v2Dec1)
+        assertEquals(4, v2Dec1Facts.bucketParts)
+        assertEquals(25, v2Dec1Facts.fullSameGroupPages)
+        assertTrue(v2Dec1Facts.fullSameGroup)
+
+        // BucketIndex matches groups strictly as normalized whole strings (collaborations stay separate).
+        val v2CollabFacts = bucketIndex.facts(v2Collab)
+        assertEquals(4, v2CollabFacts.bucketParts)
+        assertEquals(null, v2CollabFacts.fullSameGroupPages)
+        assertFalse(v2CollabFacts.fullSameGroup)
+
+        val v2PartialFacts = bucketIndex.facts(v2Partial)
+        assertEquals(null, v2PartialFacts.fullSameGroupPages)
+        assertFalse(v2PartialFacts.fullSameGroup)
+
+        // Exact number 10.5 has 3 uploads (v2SameA, v2SameB, v2SameBlank) and 1 normalized non-blank group.
+        val same10p5 = bucketIndex.facts(v2SameA)
+        assertEquals(3, same10p5.sameNumberCount)
+        assertEquals(1, same10p5.sameNumberGroups)
+
+        // Chapter 13 with neighbors 10 and nothing at 12 or 14 reports both neighbor flags false.
+        val gapFacts = bucketIndex.facts(gapCh13)
+        assertFalse(gapFacts.hasPrevChapter)
+        assertFalse(gapFacts.hasNextChapter)
+    }
 }

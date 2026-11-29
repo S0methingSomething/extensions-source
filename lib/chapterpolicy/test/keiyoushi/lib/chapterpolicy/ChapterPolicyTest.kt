@@ -229,4 +229,109 @@ class ChapterPolicyTest {
         assertEquals("", formatChapterLabels("[{labels}]", emptyList()))
         assertEquals("", formatChapterLabels("  ", listOf("A")))
     }
+
+    @Test
+    fun `series baselines and expanded bucket facts bind via STANDARD_CHAPTER_RULE_VARIABLES`() {
+        val rules = SelExpr.compile(
+            """
+            candidate: pages == null or pages > 0
+            score: seriesChapterCount * 100 + seriesMedianPages * 10 + seriesMedianWidth + seriesMedianMbPerPage * 100 + (hasNextChapter ? 1 : 0) + sameNumberGroups
+            """.trimIndent(),
+            STANDARD_CHAPTER_RULE_VARIABLES,
+        )
+        data class RichItem(
+            val id: String,
+            val number: Double,
+            val group: String,
+            val pages: Int,
+            val sizeMb: Double,
+            val widthPx: Int,
+        )
+        val items = listOf(
+            RichItem("1", 1.0, "G1", 10, 5.0, 800), // 0.5 MB/p
+            RichItem("2", 1.0, "G2", 20, 20.0, 1200), // 1.0 MB/p
+            RichItem("3", 2.0, "G1", 30, 60.0, 1600), // 2.0 MB/p
+        )
+        val policy = ChapterPolicy(
+            variables = STANDARD_CHAPTER_RULE_VARIABLES,
+            adapter = ChapterAdapter<RichItem>(
+                id = { it.id },
+                number = { it.number },
+                volume = { null },
+                group = { it.group },
+                pages = { it.pages },
+                isPartial = { false },
+                uploadedAtMillis = { null },
+                bindFields = { item, bind ->
+                    bind("pages", item.pages)
+                    bind("number", item.number)
+                    bind("group", item.group)
+                },
+                sizeMb = { it.sizeMb },
+                widthPx = { it.widthPx },
+            ),
+        )
+        val result = policy.evaluate(items, rules, now)
+        // count=3 (300), medianPages=20 (200), medianWidth=1200, medianMbPerPage=1.0 (100), hasNext=1, sameNumberGroups=2 => 1803
+        assertEquals(1803.0, result.scores[items[0]]!!, 1e-6)
+        // item 2: hasNextChapter=false (0), sameNumberGroups=1 => 1801
+        assertEquals(1801.0, result.scores[items[2]]!!, 1e-6)
+    }
+
+    @Test
+    fun `series baselines exclude candidate-rejected items compute even medians and handle all-missing inputs`() {
+        val rules = SelExpr.compile(
+            """
+            candidate: pages == null or pages > 2
+            score: (seriesChapterCount * 1000) + (seriesMedianPages ?? -1) + (seriesMedianWidth ?? -1) + (seriesMedianMbPerPage ?? -1)
+            """.trimIndent(),
+            STANDARD_CHAPTER_RULE_VARIABLES,
+        )
+        data class RichItem(
+            val id: String,
+            val number: Double,
+            val group: String,
+            val pages: Int?,
+            val sizeMb: Double?,
+            val widthPx: Int?,
+        )
+        val policy = ChapterPolicy(
+            variables = STANDARD_CHAPTER_RULE_VARIABLES,
+            adapter = ChapterAdapter<RichItem>(
+                id = { it.id },
+                number = { it.number },
+                volume = { null },
+                group = { it.group },
+                pages = { it.pages },
+                isPartial = { false },
+                uploadedAtMillis = { null },
+                bindFields = { item, bind ->
+                    bind("pages", item.pages)
+                    bind("number", item.number)
+                    bind("group", item.group)
+                },
+                sizeMb = { it.sizeMb },
+                widthPx = { it.widthPx },
+            ),
+        )
+
+        val promo = RichItem("promo", 1.0, "G1", 2, 0.2, 500)
+        val zeroMetrics = RichItem("z", 2.0, "G1", 10, 0.0, 0)
+        val validA = RichItem("a", 3.0, "G1", 20, 10.0, 1000) // 0.5 MB/p
+        val validB = RichItem("b", 4.0, "G1", 30, 30.0, 1400) // 1.0 MB/p
+        val validC = RichItem("c", 5.0, "G1", 40, 80.0, 1800) // 2.0 MB/p
+
+        val evaluated = policy.evaluate(listOf(promo, zeroMetrics, validA, validB, validC), rules, now)
+        // promo is dropped by candidate gate => 4 eligible items.
+        // pages: [10, 20, 30, 40] -> median 25.0
+        // widths: [1000, 1400, 1800] -> median 1400.0
+        // mb/page: [0.5, 1.0, 2.0] -> median 1.0
+        assertFalse(evaluated.scores.containsKey(promo))
+        assertEquals(4000.0 + 25.0 + 1400.0 + 1.0, evaluated.scores[validA]!!, 1e-6)
+
+        val missingOnly = listOf(RichItem("m1", 1.0, "G1", null, null, null))
+        val emptyMetrics = policy.evaluate(missingOnly, rules, now)
+        // count=1 (1000) + three nulls (-3) => 997.0
+        assertEquals(997.0, emptyMetrics.scores[missingOnly[0]]!!, 1e-6)
+    }
 }

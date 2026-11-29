@@ -182,16 +182,22 @@ group) and precomputes per-item facts:
 |---|---|---|
 | `isDecimal` | Boolean | item's chapter number is not an integer (e.g. 7.5) |
 | `parts` | Int | number of distinct decimal values in the item's (volume, integer part, group) bucket |
-| `fullExists` | Boolean | a full (non-decimal) upload of the same integer chapter exists **in the same group & volume** |
-| `fullSameGroup` | Boolean | alias of the same-bucket full-existence check |
+| `bucketParts` | Int | number of distinct decimal values in the item's (volume, integer part) bucket across **all** groups |
+| `fullExists` | Boolean | a full (non-decimal) upload of the same integer chapter exists in the same volume (any group) |
+| `fullSameGroup` | Boolean | a full (non-decimal) upload of the same integer chapter exists in the same (volume, group) bucket |
 | `fullExistsAnyVolume` | Boolean | a full upload of the same integer chapter exists in any volume |
-| `fullPages` | Int? | max page count among full uploads in the local bucket |
+| `fullPages` | Int? | max page count among full uploads in the same (volume, integer part) bucket (any group) |
+| `fullSameGroupPages` | Int? | max page count among full uploads in the same (volume, integer part, group) bucket |
 | `decimalPagesSum` | Int | sum of pages of distinct decimal uploads in the bucket |
 | `isCleanBody` | Boolean | `parts > 0 && fullPages != null && 0.75*fullPages <= decimalPagesSum <= 1.25*fullPages` |
+| `sameNumberCount` | Int | number of uploads sharing the item's exact chapter number |
+| `sameNumberGroups` | Int | number of distinct groups among uploads sharing the item's exact chapter number |
+| `hasPrevChapter` | Boolean | an upload with integer chapter `floor(number) - 1` exists in the series |
+| `hasNextChapter` | Boolean | an upload with integer chapter `floor(number) + 1` exists in the series |
 
 These power "split-upload" logic: a 7.5 upload that is a fragment of chapter 7
 can be hidden when the real 7 exists (`hide: isDecimal and fullExists and …`).
-The framework binds all 8 automatically **only when the rules reference them**.
+The framework binds all 14 bucket facts automatically **only when the rules reference them**.
 
 ---
 
@@ -203,7 +209,9 @@ Package `keiyoushi.lib.chapterpolicy`. Pure Kotlin, `api(project(":lib:selexpr")
 public fun chapterAgeDays(nowMillis: Long, uploadedAtMillis: Long?): Double?
 // = uploadedAtMillis?.let { ((nowMillis - it).coerceAtLeast(0L) / 86_400_000.0) }
 
-public val BUCKET_FACT_VARIABLES: Set<String>  // the 8 names in §4
+public val BUCKET_FACT_VARIABLES: Set<String>          // the 14 bucket fact names in §4
+public val SERIES_BASELINE_VARIABLES: Set<String>      // seriesChapterCount, seriesMedianPages, seriesMedianWidth, seriesMedianMbPerPage
+public val STANDARD_CHAPTER_RULE_VARIABLES: Map<String, VariableType> // shared 44-variable schema
 
 public class ChapterAdapter<T>(
     public val id: (T) -> String,
@@ -214,6 +222,8 @@ public class ChapterAdapter<T>(
     public val isPartial: (T) -> Boolean,
     public val uploadedAtMillis: (T) -> Long?,
     public val bindFields: (item: T, bind: (String, Any?) -> Unit) -> Unit,
+    public val sizeMb: (T) -> Double? = { null },
+    public val widthPx: (T) -> Int? = { null },
 )
 
 public class PolicyResult<T>(
@@ -402,9 +412,9 @@ from `Chapter.toUpload()` and `Volume.toUpload()` before constructing
   - When `deduplicate` is true, groups `report.visible` by positive chapter number (keeping volumes and non-positive chapters unmerged) and picks the winner via `ChapterSelection.compareScoresDescending` followed by `ChapterSelection.compareNullableRanks(groupRank(l), groupRank(r))`, breaking ties only among top-scoring uploads using exact case-insensitive `preferredRank` matching (`MangaDotUpload.matchesGroup`).
   - Renders `SChapter` via `upload.toSChapter(labelSuffix)` using `formatChapterLabels(labelTemplate, labels)` and `groupNames.joinToString(" • ")`.
   - Always pads `null` scanlators with `'\u200B'` when any kept chapter has a non-null scanlator (app treats `null` scanlator as "unknown" otherwise).
-- Adapter & variables (`CHAPTER_RULE_VARIABLES`, 34 typed entries):
+- Adapter & variables (`CHAPTER_RULE_VARIABLES = STANDARD_CHAPTER_RULE_VARIABLES`, 44 typed entries):
   - `group` and `scanlator` both bind `groupExpressionValue` (`" & "`-joined group names so `hasGroup()` splits co-uploaders cleanly).
-  - `chapter` (`displayName`), `source` (API `source` string), `number` (`Double?`, `null` on volumes), `volume` (`Double?`, also drives `volumeKey` per-volume bucketing), `pages` (API `pageCount`, `null` on volumes), `partial` (`false`), `groupRank` (0-based `preferredRank`), `ageDays`, and the 8 bucket facts.
+  - `chapter` (`displayName`), `source` (API `source` string), `number` (`Double?` via exact decimal string conversion, `null` on volumes), `volume` (`Double?`, also drives `volumeKey` per-volume bucketing), `pages` (API `pageCount`, `null` on volumes), `partial` (`false`), `groupRank` (0-based `preferredRank`), `ageDays`, the 14 bucket facts, and the 4 series baselines (`seriesChapterCount`, `seriesMedianPages`, `seriesMedianWidth`, `seriesMedianMbPerPage`).
   - Toonkotsu compatibility stubs (`slug`, `size`, `width`, `likes`, `sourceRank`, `isAlt`) bind typed `null` or `false` (`preferredSources` binds `emptyList()`) so ported rules with null guards work unchanged.
 - Prefs: `pref_chapter_mode` (chapters/volumes/both),
   `pref_deduplicate_chapters` (switch; controls deduplication only, without disabling policy prefs),

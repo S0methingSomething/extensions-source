@@ -3,6 +3,17 @@ package keiyoushi.lib.selexpr
 import java.util.IdentityHashMap
 import java.util.Locale
 
+internal class BucketExtras(
+    val bucketParts: Int = 0,
+    val fullSameGroupPages: Int? = null,
+    val sameNumberCount: Int = 0,
+    val sameNumberGroups: Int = 0,
+    val hasPrevChapter: Boolean = false,
+    val hasNextChapter: Boolean = false,
+)
+
+private val EMPTY_BUCKET_EXTRAS = BucketExtras()
+
 /**
  * Facts about the whole-number chapter bucket that contains an upload.
  *
@@ -18,7 +29,15 @@ public class BucketFacts internal constructor(
     public val fullExistsAnyVolume: Boolean,
     public val fullPages: Int?,
     public val decimalPagesSum: Int,
+    private val extras: BucketExtras = EMPTY_BUCKET_EXTRAS,
 ) {
+    public val bucketParts: Int get() = extras.bucketParts
+    public val fullSameGroupPages: Int? get() = extras.fullSameGroupPages
+    public val sameNumberCount: Int get() = extras.sameNumberCount
+    public val sameNumberGroups: Int get() = extras.sameNumberGroups
+    public val hasPrevChapter: Boolean get() = extras.hasPrevChapter
+    public val hasNextChapter: Boolean get() = extras.hasNextChapter
+
     /** Whether the group's decimal body conserves to the full chapter's page count. */
     public val isCleanBody: Boolean
         get() = parts > 0 &&
@@ -41,10 +60,17 @@ public class BucketIndex<T>(
     private class LocalBucket(val id: Int) {
         var fullExists: Boolean = false
         var fullPages: Int? = null
+        var distinctDecimals: HashSet<Double>? = null
+
+        fun addDecimal(value: Double) {
+            val decimals = distinctDecimals ?: HashSet<Double>().also { distinctDecimals = it }
+            decimals.add(value)
+        }
     }
 
     private class GroupBucket {
         var fullExists: Boolean = false
+        var fullPages: Int? = null
         var decimalPagesSum: Int = 0
         var parts: Int = 0
         var firstDecimal: Double? = null
@@ -77,17 +103,48 @@ public class BucketIndex<T>(
         }
     }
 
+    private class ExactNumberBucket {
+        var uploadCount: Int = 0
+        private var firstGroupId: Int? = null
+        private var groupIds: HashSet<Int>? = null
+
+        fun record(groupId: Int?) {
+            uploadCount++
+            if (groupId == null) return
+            val first = firstGroupId
+            if (first == null) {
+                firstGroupId = groupId
+            } else if (first != groupId) {
+                val ids = groupIds ?: HashSet<Int>().also {
+                    it.add(first)
+                    groupIds = it
+                }
+                ids.add(groupId)
+            }
+        }
+
+        val distinctGroups: Int
+            get() = groupIds?.size ?: if (firstGroupId != null) 1 else 0
+    }
+
+    private data class ExactKey(val scopeKey: Long, val numberBits: Long)
+
     private class ItemMeta(
         val local: LocalBucket,
         val group: GroupBucket,
+        val exact: ExactNumberBucket,
         val integerPart: Int,
         val isDecimal: Boolean,
         var fullExistsAnyVolume: Boolean,
+        var hasPrevChapter: Boolean,
+        var hasNextChapter: Boolean,
     )
 
     private val localBuckets = HashMap<Long, LocalBucket>(capacity(items.size))
     private val groupBuckets = HashMap<Long, GroupBucket>(capacity(items.size))
+    private val exactBuckets = HashMap<ExactKey, ExactNumberBucket>(capacity(items.size))
     private val fullsByChapter = HashSet<Int>(capacity(items.size))
+    private val bucketIntegers = HashSet<Int>(capacity(items.size))
     private val itemMeta = IdentityHashMap<T, ItemMeta>(items.size)
 
     init {
@@ -127,6 +184,10 @@ public class BucketIndex<T>(
             val local = localBuckets.getOrPut(scopeKey) { LocalBucket(localBuckets.size) }
             val groupKey = local.id.toLong() shl 32 or (groupId?.toLong() ?: 0L)
             val groupBucket = groupBuckets.getOrPut(groupKey) { GroupBucket() }
+            val exactBucket = exactBuckets.getOrPut(ExactKey(scopeKey, chapterNumber.toBits())) { ExactNumberBucket() }
+            exactBucket.record(groupId)
+            bucketIntegers.add(integerPart)
+
             val isFull = chapterNumber == integerPart.toDouble() && !partial(item)
             val isDecimal = chapterNumber != integerPart.toDouble()
 
@@ -134,27 +195,35 @@ public class BucketIndex<T>(
                 local.fullExists = true
                 groupBucket.fullExists = true
                 val pageCount = pages(item)
-                val currentFullPages = local.fullPages
-                if (pageCount != null && (currentFullPages == null || pageCount > currentFullPages)) {
-                    local.fullPages = pageCount
+                if (pageCount != null) {
+                    val currentFullPages = local.fullPages
+                    if (currentFullPages == null || pageCount > currentFullPages) local.fullPages = pageCount
+                    val currentGroupFullPages = groupBucket.fullPages
+                    if (currentGroupFullPages == null || pageCount > currentGroupFullPages) groupBucket.fullPages = pageCount
                 }
                 fullsByChapter.add(integerPart)
             }
             if (isDecimal) {
+                local.addDecimal(chapterNumber)
                 groupBucket.addDecimal(chapterNumber, pages(item) ?: 0)
             }
             itemMeta[item] = ItemMeta(
                 local = local,
                 group = groupBucket,
+                exact = exactBucket,
                 integerPart = integerPart,
                 isDecimal = isDecimal,
                 fullExistsAnyVolume = false,
+                hasPrevChapter = false,
+                hasNextChapter = false,
             )
         }
 
         items.forEach { addUpload(it) }
         itemMeta.values.forEach { meta ->
             meta.fullExistsAnyVolume = meta.integerPart in fullsByChapter
+            meta.hasPrevChapter = meta.integerPart - 1 in bucketIntegers
+            meta.hasNextChapter = meta.integerPart + 1 in bucketIntegers
         }
     }
 
@@ -168,6 +237,14 @@ public class BucketIndex<T>(
             fullExistsAnyVolume = meta.fullExistsAnyVolume,
             fullPages = meta.local.fullPages,
             decimalPagesSum = meta.group.decimalPagesSum,
+            extras = BucketExtras(
+                bucketParts = meta.local.distinctDecimals?.size ?: 0,
+                fullSameGroupPages = meta.group.fullPages,
+                sameNumberCount = meta.exact.uploadCount,
+                sameNumberGroups = meta.exact.distinctGroups,
+                hasPrevChapter = meta.hasPrevChapter,
+                hasNextChapter = meta.hasNextChapter,
+            ),
         )
     }
 

@@ -786,10 +786,11 @@ abstract class MangaDot :
             dialogMessage = """
                 Available values:
                 Chapters: scanlator (alias: group), chapter, number, volume, ageDays, title, source, pages, partial
-                Preferences: preferredScanlators, preferredGroups (same list), groupRank, preferredSources, sourceRank
                 Series: genres, status, type, year, originalLanguage, seriesSlug
+                Series baselines: seriesChapterCount, seriesMedianPages, seriesMedianWidth, seriesMedianMbPerPage
+                Preferences: preferredScanlators, preferredGroups (same list), groupRank, preferredSources, sourceRank
                 Ported-rule stubs (null/neutral): slug, isAlt, size, width, likes
-                Bucket facts: isDecimal, parts, fullExists, fullSameGroup, fullExistsAnyVolume, fullPages, decimalPagesSum, isCleanBody
+                Bucket facts: isDecimal, parts, bucketParts, fullExists, fullSameGroup, fullExistsAnyVolume, fullPages, fullSameGroupPages, decimalPagesSum, isCleanBody, sameNumberCount, sameNumberGroups, hasPrevChapter, hasNextChapter
             """.trimIndent()
             setDefaultValue("")
             setOnBindEditTextListener { editText ->

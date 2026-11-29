@@ -1,41 +1,9 @@
 package eu.kanade.tachiyomi.extension.en.toonkotsu
 
+import keiyoushi.lib.chapterpolicy.STANDARD_CHAPTER_RULE_VARIABLES
 import keiyoushi.lib.selexpr.VariableType
 
-internal val CHAPTER_RULE_VARIABLES: Map<String, VariableType> = mapOf(
-    "group" to VariableType.STRING,
-    "slug" to VariableType.STRING,
-    "source" to VariableType.STRING,
-    "partial" to VariableType.BOOLEAN,
-    "isAlt" to VariableType.BOOLEAN,
-    "size" to VariableType.NUMBER,
-    "pages" to VariableType.NUMBER,
-    "width" to VariableType.NUMBER,
-    "number" to VariableType.NUMBER,
-    "volume" to VariableType.NUMBER,
-    "ageDays" to VariableType.NUMBER,
-    "likes" to VariableType.NUMBER,
-    "sourceRank" to VariableType.NUMBER,
-    "groupRank" to VariableType.NUMBER,
-    "preferredSources" to VariableType.LIST,
-    "preferredGroups" to VariableType.LIST,
-    "genres" to VariableType.LIST,
-    "title" to VariableType.STRING,
-    "seriesSlug" to VariableType.STRING,
-    "chapter" to VariableType.STRING,
-    "year" to VariableType.NUMBER,
-    "type" to VariableType.STRING,
-    "originalLanguage" to VariableType.STRING,
-    "status" to VariableType.STRING,
-    "isDecimal" to VariableType.BOOLEAN,
-    "parts" to VariableType.NUMBER,
-    "fullExists" to VariableType.BOOLEAN,
-    "fullSameGroup" to VariableType.BOOLEAN,
-    "fullExistsAnyVolume" to VariableType.BOOLEAN,
-    "fullPages" to VariableType.NUMBER,
-    "decimalPagesSum" to VariableType.NUMBER,
-    "isCleanBody" to VariableType.BOOLEAN,
-)
+internal val CHAPTER_RULE_VARIABLES: Map<String, VariableType> = STANDARD_CHAPTER_RULE_VARIABLES
 
 internal const val POLICY_TIER_GAP = 100.0
 internal const val MAX_NON_TIER_BONUS = 60.0

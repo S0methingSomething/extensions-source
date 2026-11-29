@@ -473,4 +473,36 @@ class DefaultChapterRulesTest {
             )
         }
     }
+
+    @Test
+    fun `toonkotsu schema supports scanlator aliases and policy-neutral helpers`() {
+        val customRules = SelExpr.compile(
+            """
+            candidate: pages == null or pages > 0
+            let hasGenres = not empty(genres)
+            let isBareDec = isDecimal and frac(number) > 0 and not hasWord(chapter, 'extra', 'omake') and not hasPrevChapter and not hasNextChapter
+            hide 'bare-decimal': isBareDec
+            score: (hasGenres and hasWord(genres, 'long strip') ? 100 : 0) + (hasCompact(scanlator, 'yenpress') ? 500 : 0) + (preferredScanlators != null and (scanlator in preferredScanlators) ? 50 : 0) + (seriesMedianMbPerPage ?? 0) * 10 + sameNumberGroups
+            label 'Compact': hasCompact(scanlator, 'yenpress')
+            """.trimIndent(),
+            CHAPTER_RULE_VARIABLES,
+        )
+
+        val frame = customRules.newFrame()
+        frame.set("scanlator", "Yen-Press")
+        frame.set("preferredScanlators", listOf("Yen-Press"))
+        frame.set("genres", listOf("Action", "Long-Strip"))
+        frame.set("chapter", "Chapter 5.10")
+        frame.set("pages", 20)
+        frame.set("number", 5.10)
+        frame.set("isDecimal", true)
+        frame.set("hasPrevChapter", false)
+        frame.set("hasNextChapter", false)
+        frame.set("seriesMedianMbPerPage", 1.5)
+        frame.set("sameNumberGroups", 2)
+
+        assertTrue(customRules.hides(frame))
+        assertEquals(667.0, customRules.score(frame), 1e-6)
+        assertEquals(listOf("Compact"), customRules.matchedLabels(frame))
+    }
 }

@@ -803,5 +803,179 @@ class SelExprTest {
             SelExpr.compile("hide: hasGroup(group)", setOf("group"))
         }
         assertTrue(error.message!!.contains("hasGroup() needs a haystack and at least one needle"))
+        val compactError = assertThrows(Exception::class.java) {
+            SelExpr.compile("hide: hasCompact(group)", setOf("group"))
+        }
+        assertTrue(compactError.message!!.contains("hasCompact() needs a haystack and at least one needle"))
+    }
+
+    @Test
+    fun `len empty floor ceil round frac and hasCompact work on edge inputs`() {
+        val rules = SelExpr.compile(
+            """
+            let nLen = len(title) + len(genres) + len(number)
+            let isEmpty = empty(title) and empty(genres) and not empty(number)
+            let f = floor(number) + ceil(number) + round(number)
+            let fr = frac(number)
+            let compactMatch = hasCompact(group, 'yenpress', 'kmanga') or hasCompact(genres, 'longstrip')
+            let listWord = hasWord(genres, '4 koma', 'action')
+            let listGroup = hasGroup(genres, 'flame')
+            score: (isEmpty ? 100 : 0) + nLen + (f ?? 0) + (fr ?? -1) + (compactMatch ? 10 : 0) + (listWord ? 2 : 0) + (listGroup ? 4 : 0)
+            """.trimIndent(),
+            mapOf(
+                "title" to VariableType.STRING,
+                "genres" to VariableType.LIST,
+                "group" to VariableType.STRING,
+                "number" to VariableType.NUMBER,
+            ),
+        )
+        val frame = rules.newFrame()
+        frame.set("title", "   ")
+        frame.set("genres", emptyList<String>())
+        frame.set("group", "Yen-Press!")
+        frame.set("number", 12.10)
+        // isEmpty=true (100), nLen=3+0+0=3, f=12+13+12=37, fr=0.1, compactMatch=true (10)
+        assertEquals(150.1, rules.score(frame), 1e-6)
+
+        frame.clear()
+        frame.set("title", "Ab")
+        frame.set("genres", listOf("4-Koma", "Flame Scans"))
+        frame.set("group", null)
+        frame.set("number", 12.005)
+        // isEmpty=false, nLen=2+2+0=4, f=12+13+12=37, fr=0.005, compactMatch=false, listWord=true(2), listGroup=true(4)
+        assertEquals(47.005, rules.score(frame), 1e-6)
+
+        frame.clear()
+        frame.set("title", null)
+        frame.set("genres", listOf("Long-Strip"))
+        frame.set("group", null)
+        frame.set("number", null)
+        // nLen=0+1+0=1; empty(null) && not empty(null) => false; compactMatch via genres=true (10); fr=null => -1
+        assertEquals(10.0, rules.score(frame), 1e-6)
+
+        // Runtime needles + non-string/list fallback checks
+        val runtime = SelExpr.compile(
+            "hide: hasWord(genres, needle) or hasGroup(genres, needle) or hasCompact(group, needle) or empty(number)",
+            mapOf("genres" to VariableType.LIST, "group" to VariableType.STRING, "needle" to VariableType.STRING, "number" to VariableType.NUMBER),
+        )
+        val rFrame = runtime.newFrame()
+        rFrame.set("genres", listOf("Flame Scans"))
+        rFrame.set("group", "K Manga")
+        rFrame.set("needle", "flame")
+        rFrame.set("number", 1)
+        assertTrue(runtime.hides(rFrame))
+        rFrame.set("genres", listOf("Other"))
+        rFrame.set("needle", "kmanga")
+        assertTrue(runtime.hides(rFrame))
+        rFrame.set("needle", "missing")
+        assertFalse(runtime.hides(rFrame))
+    }
+
+    @Test
+    fun `candidate rejects derived bucket and series baseline variables`() {
+        val derivedVars = listOf(
+            "bucketParts",
+            "fullSameGroupPages",
+            "sameNumberCount",
+            "sameNumberGroups",
+            "hasPrevChapter",
+            "hasNextChapter",
+            "seriesChapterCount",
+            "seriesMedianPages",
+            "seriesMedianWidth",
+            "seriesMedianMbPerPage",
+        )
+        val schema = mapOf(
+            "bucketParts" to VariableType.NUMBER,
+            "fullSameGroupPages" to VariableType.NUMBER,
+            "sameNumberCount" to VariableType.NUMBER,
+            "sameNumberGroups" to VariableType.NUMBER,
+            "hasPrevChapter" to VariableType.BOOLEAN,
+            "hasNextChapter" to VariableType.BOOLEAN,
+            "seriesChapterCount" to VariableType.NUMBER,
+            "seriesMedianPages" to VariableType.NUMBER,
+            "seriesMedianWidth" to VariableType.NUMBER,
+            "seriesMedianMbPerPage" to VariableType.NUMBER,
+        )
+        for (variable in derivedVars) {
+            val expr = if (schema.getValue(variable) == VariableType.BOOLEAN) {
+                "candidate: $variable"
+            } else {
+                "candidate: $variable > 0"
+            }
+            assertThrows("expected $variable to be rejected in candidate:", SelExprException::class.java) {
+                SelExpr.compile(expr, schema)
+            }
+        }
+    }
+
+    @Test
+    fun `new builtins validate arity types and edge cases including specialize equivalence`() {
+        val schema = mapOf(
+            "number" to VariableType.NUMBER,
+            "genres" to VariableType.LIST,
+            "group" to VariableType.STRING,
+        )
+        listOf(
+            "score: len()",
+            "score: len('a', 'b')",
+            "hide: len('a')",
+            "hide: empty()",
+            "hide: empty('a', 'b')",
+            "score: empty('a')",
+            "score: floor()",
+            "score: ceil(1, 2)",
+            "score: frac(1, 2)",
+            "hide: hasCompact('a')",
+            "score: hasCompact('a', 'b')",
+        ).forEach { invalid ->
+            assertThrows("expected compile failure for $invalid", SelExprException::class.java) {
+                SelExpr.compile(invalid, schema)
+            }
+        }
+
+        val badNumericFrame = SelExpr.compile("score: floor('x')", schema).newFrame()
+        assertThrows(SelExprException::class.java) {
+            SelExpr.compile("score: floor('x')", schema).score(badNumericFrame)
+        }
+        val nonTextHaystack = SelExpr.compile(
+            "hide: hasCompact(number, 'a') or hasWord(number, 'a') or hasGroup(number, 'a')",
+            schema,
+        )
+        val nonTextFrame = nonTextHaystack.newFrame()
+        nonTextFrame.set("number", 42)
+        assertFalse(nonTextHaystack.hides(nonTextFrame))
+
+        val edgeRules = SelExpr.compile(
+            """
+            let fNeg = floor(-3.25)
+            let cNeg = ceil(-3.25)
+            let rNeg = round(-3.6)
+            let frNeg = frac(-3.25)
+            let frInt = frac(7.0)
+            let wMatch = hasWord(genres, 'action', 'romance', 'sci fi', 'comedy')
+            let gMatch = hasGroup(genres, 'flame scans', 'tcb', 'asura')
+            let cmpMatch = hasCompact(genres, 'scifi')
+            score: fNeg + cNeg + rNeg + frNeg + frInt + (wMatch ? 10 : 0) + (gMatch ? 20 : 0) + (cmpMatch ? 40 : 0) + (empty(group) ? 100 : 0) + len(group)
+            """.trimIndent(),
+            schema,
+        )
+
+        val dynamicFrame = edgeRules.newFrame()
+        dynamicFrame.set("genres", listOf(null, 42, "Sci-Fi", "Flame Scans"))
+        dynamicFrame.set("group", " \t ")
+        // fNeg=-4, cNeg=-3, rNeg=-4, frNeg=0.25, frInt=0, wMatch=10, gMatch=20, cmpMatch=40, empty=100, len=3 => 162.25
+        val expected = 162.25
+        assertEquals(expected, edgeRules.score(dynamicFrame), 1e-6)
+
+        val specialized = edgeRules.specialize(mapOf("genres" to listOf(null, 42, "Sci-Fi", "Flame Scans")))
+        val specFrame = specialized.newFrame()
+        specFrame.set("group", " \t ")
+        assertEquals(expected, specialized.score(specFrame), 1e-6)
+
+        val floatRules = SelExpr.compile("score: frac(number)", schema)
+        val floatFrame = floatRules.newFrame()
+        floatFrame.set("number", 12.005f)
+        assertEquals(0.005, floatRules.score(floatFrame), 1e-9)
     }
 }

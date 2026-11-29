@@ -437,4 +437,106 @@ class ChapterRulesTest {
         assertTrue(result[0].name == "Volume 1")
         assertTrue(result[1].name == "Volume 2")
     }
+
+    @Test
+    fun `series baselines and fractional helpers work on mangadot uploads`() {
+        val rules = SelExpr.compile(
+            """
+            let isBareDec = isDecimal and frac(number) >= 0.1 and not hasWord(chapter, 'extra', 'omake') and not hasPrevChapter and not hasNextChapter
+            hide 'bare-orphan-decimal': isBareDec
+            score: (seriesChapterCount * 10) + (seriesMedianPages ?? 0) + (hasCompact(scanlator, 'yenpress') ? 500 : 0) + (hasWord(genres, 'action') ? 50 : 0)
+            """.trimIndent(),
+            CHAPTER_RULE_VARIABLES,
+        )
+        val full1 = Chapter(id = 1, number = 1f, scanlator = "Yen-Press", pageCount = 20).toUpload()
+        val orphanDec = Chapter(id = 2, number = 5.10f, name = "", scanlator = "Unknown", pageCount = 4).toUpload()
+        val full1Alt = Chapter(id = 3, number = 1f, scanlator = "Other", pageCount = 10).toUpload()
+
+        val result = selectChapters(
+            uploads = listOf(full1, orphanDec, full1Alt),
+            deduplicate = true,
+            rules = rules,
+            title = "Series",
+            preferredScanlators = emptyList(),
+            seriesConstants = mapOf("genres" to listOf("Action")),
+        )
+
+        assertEquals(1, result.size)
+        assertEquals("Yen-Press", result.single().scanlator)
+    }
+
+    @Test
+    fun `manga scoring context exposes typed genres metadata and handles showTags toggle`() {
+        val manga = Manga(
+            id = 42,
+            title = "Test Series",
+            genres = listOf("Action", "Drama"),
+            tags = listOf(
+                TagCategory(category = "Format", tags = listOf(TagItem(name = "Long Strip"), TagItem(name = "4-Koma"))),
+            ),
+            status = "Completed",
+            origin = "KR",
+            year = 2021,
+        )
+        val withTags = manga.scoringContext(showTags = true)
+        assertEquals(listOf("Action", "Drama", "4-Koma", "Long Strip"), withTags["genres"])
+        assertEquals("Manhwa", withTags["type"])
+        assertEquals("ko", withTags["originalLanguage"])
+        assertEquals("completed", withTags["status"])
+        assertEquals(2021, withTags["year"])
+        assertEquals("42", withTags["seriesSlug"])
+
+        val withoutTags = manga.scoringContext(showTags = false)
+        assertEquals(listOf("Action", "Drama"), withoutTags["genres"])
+    }
+
+    @Test
+    fun `portable toonkotsu-style multi-stage policy evaluates in both all and deduplicate modes`() {
+        val portablePolicy = SelExpr.compile(
+            """
+            candidate: pages == null or pages > 0
+            let hasGenres = not empty(genres)
+            let isSplit = isDecimal and frac(number) > 0 and fullExists and between(parts, 2, 6)
+            hide 'split': isSplit
+            tier('official', 4000): hasCompact(group, 'vizmedia') or hasWord(scanlator, 'manga plus')
+            veto('tiny-anon', 500): (group == '' or group == 'Unknown') and pages != null and pages < 5
+            score('meta'): (hasGenres and hasWord(genres, 'long strip') ? 20 : 0) + len(genres) + (seriesMedianPages ?? 0)
+            label 'Official': hasCompact(group, 'vizmedia') or hasWord(scanlator, 'manga plus')
+            """.trimIndent(),
+            CHAPTER_RULE_VARIABLES,
+        )
+        val vizFull = Chapter(id = 1, number = 10f, scanlator = "VIZ Media", pageCount = 20).toUpload()
+        val split1 = Chapter(id = 2, number = 10.1f, scanlator = "Anon", pageCount = 10).toUpload()
+        val split2 = Chapter(id = 3, number = 10.2f, scanlator = "Anon", pageCount = 10).toUpload()
+        val anonFull = Chapter(id = 4, number = 10f, scanlator = "Unknown", pageCount = 4).toUpload()
+        val context = mapOf("genres" to listOf("Action", "Long Strip"))
+
+        // All-uploads mode still enforces hide/candidate/labels and preserves non-hidden uploads.
+        val allMode = selectChapters(
+            uploads = listOf(vizFull, split1, split2, anonFull),
+            deduplicate = false,
+            rules = portablePolicy,
+            title = "Series",
+            preferredScanlators = emptyList(),
+            seriesConstants = context,
+            labelTemplate = "[{labels}]",
+        )
+        assertEquals(2, allMode.size)
+        assertTrue(allMode.any { it.scanlator == "VIZ Media" && it.name.endsWith("[Official]") })
+        assertTrue(allMode.any { it.scanlator == "Unknown" })
+
+        // Deduplicate mode picks VIZ Media over Unknown for chapter 10.
+        val dedupMode = selectChapters(
+            uploads = listOf(vizFull, split1, split2, anonFull),
+            deduplicate = true,
+            rules = portablePolicy,
+            title = "Series",
+            preferredScanlators = emptyList(),
+            seriesConstants = context,
+            labelTemplate = "[{labels}]",
+        )
+        assertEquals(1, dedupMode.size)
+        assertEquals("VIZ Media", dedupMode.single().scanlator)
+        assertTrue(dedupMode.single().name.endsWith("[Official]"))
+    }
 }

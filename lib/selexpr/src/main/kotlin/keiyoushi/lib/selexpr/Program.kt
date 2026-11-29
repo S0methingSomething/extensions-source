@@ -18,6 +18,7 @@ internal enum class ValueType {
 internal const val INCLUDES = "includes"
 internal const val HAS_WORD = "hasWord"
 internal const val HAS_GROUP = "hasGroup"
+internal const val HAS_COMPACT = "hasCompact"
 internal const val MATCHES = "matches"
 
 internal sealed interface ExprNode {
@@ -306,8 +307,8 @@ internal class NodeFactory {
     }
 
     private fun callType(name: String): ValueType = when (name) {
-        INCLUDES, MATCHES, HAS_WORD, HAS_GROUP -> ValueType.BOOLEAN
-        "min", "max", "abs", "clamp", "exp", "ln", "sigmoid" -> ValueType.NUMBER
+        INCLUDES, MATCHES, HAS_WORD, HAS_GROUP, HAS_COMPACT, "empty", "between" -> ValueType.BOOLEAN
+        "min", "max", "abs", "clamp", "exp", "ln", "sigmoid", "sqrt", "pow", "tanh", "log1p", "log10", "softplus", "len", "floor", "ceil", "round", "frac" -> ValueType.NUMBER
         "norm" -> ValueType.STRING
         "coalesce" -> ValueType.UNKNOWN
         else -> ValueType.UNKNOWN
@@ -397,7 +398,7 @@ internal fun ExprNode.evaluationCost(): Int {
             else -> 0
         }
         is CallNode -> when (name) {
-            INCLUDES, HAS_WORD -> 1
+            INCLUDES, HAS_WORD, HAS_COMPACT -> 1
             HAS_GROUP -> 2
             MATCHES -> 2
             else -> 0
@@ -511,7 +512,7 @@ public class EvaluationFrame internal constructor(
             }
             is Number -> {
                 presence[slot] = PRESENCE_NUMERIC
-                numeric[slot] = value.toDouble()
+                numeric[slot] = Values.asNumber(value)
                 booleans[slot] = false
                 objects[slot] = null
             }
@@ -971,8 +972,11 @@ internal fun evaluateTextCall(node: CallNode, arguments: List<Any?>, frame: Eval
     HAS_GROUP -> {
         val needles = node.groupNeedles
         if (needles != null) {
-            val haystack = arguments.getOrNull(0) as? String ?: return false
-            Values.hasGroupMatches(haystack, needles)
+            when (val haystack = arguments.getOrNull(0)) {
+                is String -> Values.hasGroupMatches(haystack, needles)
+                is List<*> -> haystack.any { item -> item is String && Values.hasGroupMatches(item, needles) }
+                else -> false
+            }
         } else {
             Values.call(HAS_GROUP, arguments)
         }
@@ -1005,16 +1009,22 @@ internal fun containsText(text: String, needles: List<Any?>, node: CallNode, fra
 }
 
 internal fun literalHasWord(haystack: Any?, needles: List<Any?>, node: CallNode, frame: EvaluationFrame): Boolean {
-    val text = haystack as? String ?: return false
-    // The indexed corpus form carries the same token boundaries as runtime
-    // hasWord, so punctuation like `[Asura]` or `Asura/Flame` still matches.
-    val padded = " ${Values.wordCorpus(text).orEmpty()} "
-    for (binding in node.matcherBindings) {
-        val matcher = binding.matcher ?: continue
-        val mask = frame.matcherMask(binding.matcherIndex, padded, matcher)
-        if (mask and binding.patternMask != 0L) return true
+    fun matchesText(text: String): Boolean {
+        // The indexed corpus form carries the same token boundaries as runtime
+        // hasWord, so punctuation like `[Asura]` or `Asura/Flame` still matches.
+        val padded = " ${Values.wordCorpus(text).orEmpty()} "
+        for (binding in node.matcherBindings) {
+            val matcher = binding.matcher ?: continue
+            val mask = frame.matcherMask(binding.matcherIndex, padded, matcher)
+            if (mask and binding.patternMask != 0L) return true
+        }
+        return needles.any { Values.hasWord(text, it as? String ?: "") }
     }
-    return needles.any { Values.hasWord(text, it as? String ?: "") }
+    return when (haystack) {
+        is String -> matchesText(haystack)
+        is List<*> -> haystack.any { item -> item is String && matchesText(item) }
+        else -> false
+    }
 }
 
 private class Specializer(

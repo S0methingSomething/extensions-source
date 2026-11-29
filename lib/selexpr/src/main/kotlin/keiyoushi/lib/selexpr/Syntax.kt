@@ -869,6 +869,7 @@ internal object Syntax {
                 "coalesce" -> if (count == 0) "coalesce() needs at least one argument" else null
                 HAS_WORD -> if (count < 2) "${HAS_WORD}() needs a haystack and at least one needle" else null
                 HAS_GROUP -> if (count < 2) "${HAS_GROUP}() needs a haystack and at least one needle" else null
+                HAS_COMPACT -> if (count < 2) "${HAS_COMPACT}() needs a haystack and at least one needle" else null
                 in CALL_ARITIES -> {
                     val expected = CALL_ARITIES.getValue(name)
                     if (count != expected) "$name() needs exactly $expected argument${if (expected == 1) "" else "s"}" else null
@@ -1052,6 +1053,16 @@ internal object Syntax {
         "fullPages",
         "decimalPagesSum",
         "isCleanBody",
+        "bucketParts",
+        "fullSameGroupPages",
+        "sameNumberCount",
+        "sameNumberGroups",
+        "hasPrevChapter",
+        "hasNextChapter",
+        "seriesChapterCount",
+        "seriesMedianPages",
+        "seriesMedianWidth",
+        "seriesMedianMbPerPage",
     )
 
     // Parser validators throw one SelExprException per malformed construct;
@@ -1066,6 +1077,12 @@ internal object Syntax {
         "log1p" to 1,
         "log10" to 1,
         "softplus" to 1,
+        "len" to 1,
+        "empty" to 1,
+        "floor" to 1,
+        "ceil" to 1,
+        "round" to 1,
+        "frac" to 1,
         "pow" to 2,
         "clamp" to 3,
         "sigmoid" to 3,
@@ -1090,6 +1107,7 @@ internal object Syntax {
         "norm",
         "hasWord",
         "hasGroup",
+        "hasCompact",
         "between",
         "sqrt",
         "pow",
@@ -1097,5 +1115,11 @@ internal object Syntax {
         "log1p",
         "log10",
         "softplus",
+        "len",
+        "empty",
+        "floor",
+        "ceil",
+        "round",
+        "frac",
     )
 }
