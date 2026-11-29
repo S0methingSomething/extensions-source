@@ -5,8 +5,16 @@ import keiyoushi.lib.selexpr.BucketIndex
 import keiyoushi.lib.selexpr.EvaluationFrame
 import keiyoushi.lib.selexpr.Rules
 import keiyoushi.lib.selexpr.VariableType
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
+import java.util.Locale
 
 private const val MILLIS_PER_DAY = 86_400_000.0
+private const val PARALLEL_EVAL_THRESHOLD = 64
 
 /** Age in days, clamped at zero; null when the item carries no timestamp. */
 public fun chapterAgeDays(nowMillis: Long, uploadedAtMillis: Long?): Double? = uploadedAtMillis?.let { ((nowMillis - it).coerceAtLeast(0L) / MILLIS_PER_DAY) }
@@ -35,6 +43,7 @@ public val SERIES_BASELINE_VARIABLES: Set<String> = setOf(
     "seriesMedianPages",
     "seriesMedianWidth",
     "seriesMedianMbPerPage",
+    "groupChapters",
 )
 
 /** Shared typed variable schema for extensions integrating `ChapterPolicy` and `SelExpr`. */
@@ -61,6 +70,7 @@ public val STANDARD_CHAPTER_RULE_VARIABLES: Map<String, VariableType> = mapOf(
     "year" to VariableType.NUMBER,
     "partial" to VariableType.BOOLEAN,
     "isAlt" to VariableType.BOOLEAN,
+    "isVolume" to VariableType.BOOLEAN,
     "preferredGroups" to VariableType.LIST,
     "preferredScanlators" to VariableType.LIST,
     "preferredSources" to VariableType.LIST,
@@ -83,6 +93,7 @@ public val STANDARD_CHAPTER_RULE_VARIABLES: Map<String, VariableType> = mapOf(
     "seriesMedianPages" to VariableType.NUMBER,
     "seriesMedianWidth" to VariableType.NUMBER,
     "seriesMedianMbPerPage" to VariableType.NUMBER,
+    "groupChapters" to VariableType.NUMBER,
 )
 
 /** Maps a policy-agnostic chapter type onto the fields the rules engine reads. */
@@ -106,14 +117,15 @@ public class PolicyResult<T>(
     public val scores: Map<T, Double>,
     public val labels: Map<T, List<String>>,
     public val likes: Map<String, Int>?,
+    public val dedupKeys: Map<T, Any?>? = null,
 ) {
     public val visible: List<T> get() = items.filterNot { it in hidden }
 }
 
 /**
  * Evaluates a compiled rule set against a sequence of chapters: candidate
- * pre-filtering, bucket facts, hides, scores and labels, with likes fetched at
- * most once when some rule needs them.
+ * pre-filtering, bucket facts, hides/keeps, scores, labels, and policy dedup keys,
+ * with likes fetched at most once when some rule needs them.
  */
 public class ChapterPolicy<T>(
     /** Documented rule variables; the engine reads what the compiled rules actually use. */
@@ -122,11 +134,7 @@ public class ChapterPolicy<T>(
 ) {
 
     /** True when any rule part reads the likes variable. */
-    public fun usesLikes(rules: Rules?): Boolean = rules != null && (
-        rules.scoreDependsOn("likes") ||
-            rules.hideDependsOn("likes") ||
-            rules.labelDependsOn("likes")
-        )
+    public fun usesLikes(rules: Rules?): Boolean = rules != null && rules.policyDependsOn("likes")
 
     /**
      * @param fetchLikes invoked at most once, and only when needed
@@ -142,51 +150,178 @@ public class ChapterPolicy<T>(
     ): PolicyResult<T> {
         if (rules == null) {
             val likes = if (forceLikes && fetchLikes != null) fetchLikes() else null
-            return PolicyResult(items, emptySet(), emptyMap(), emptyMap(), likes)
+            return PolicyResult(items, emptySet(), emptyMap(), emptyMap(), likes, null)
         }
-
-        val eligible = candidateEligible(items, rules, nowMillis)
-        val bucketIndex = BucketIndex(
-            items = eligible,
-            number = adapter.number,
-            volume = adapter.volume,
-            group = adapter.group,
-            pages = adapter.pages,
-            partial = adapter.isPartial,
-        )
-
         val likesNeeded = usesLikes(rules) || forceLikes
         val likes = if (likesNeeded && fetchLikes != null) fetchLikes() else null
+        val context = prepareEvaluation(items, rules, nowMillis, likes)
+        return evaluateSlice(context, context.eligible).toPolicyResult(context.eligible, likes)
+    }
 
-        val frame = rules.newFrame()
+    /**
+     * Coroutine-friendly counterpart to [evaluate] that fetches likes on the caller's
+     * context (at most once) and runs candidate filtering, bucket indexing, and rule
+     * evaluation on [dispatcher], chunking larger lists across worker coroutines.
+     */
+    public suspend fun evaluateAsync(
+        items: List<T>,
+        rules: Rules?,
+        nowMillis: Long,
+        fetchLikes: (suspend () -> Map<String, Int>?)? = null,
+        forceLikes: Boolean = false,
+        dispatcher: CoroutineDispatcher = Dispatchers.Default,
+    ): PolicyResult<T> {
+        if (rules == null) {
+            val likes = if (forceLikes && fetchLikes != null) fetchLikes() else null
+            return PolicyResult(items, emptySet(), emptyMap(), emptyMap(), likes, null)
+        }
+        val likesNeeded = usesLikes(rules) || forceLikes
+        val likes = if (likesNeeded && fetchLikes != null) fetchLikes() else null
+        return withContext(dispatcher) {
+            val context = prepareEvaluation(items, rules, nowMillis, likes)
+            val eligible = context.eligible
+            if (eligible.size < PARALLEL_EVAL_THRESHOLD) {
+                evaluateSlice(context, eligible).toPolicyResult(eligible, likes)
+            } else {
+                val workers = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+                val chunkSize = (eligible.size + workers - 1) / workers
+                val slices = coroutineScope {
+                    eligible.chunked(chunkSize).map { chunk ->
+                        async { evaluateSlice(context, chunk) }
+                    }.awaitAll()
+                }
+                mergeSlices(eligible, slices, likes, rules.hasDedupPolicy)
+            }
+        }
+    }
+
+    private class EvaluationContext<T>(
+        val rules: Rules,
+        val nowMillis: Long,
+        val eligible: List<T>,
+        val bucketIndex: BucketIndex<T>?,
+        val seriesBaselines: SeriesBaselines?,
+        val groupCounts: Map<String, Int>?,
+        val likes: Map<String, Int>?,
+        val bindLikes: Boolean,
+        val hasLabels: Boolean,
+    )
+
+    private class SliceResult<T>(
+        val hidden: HashSet<T> = HashSet(),
+        val scores: HashMap<T, Double> = HashMap(),
+        val labels: HashMap<T, List<String>> = HashMap(),
+        val dedupKeys: HashMap<T, Any?>? = null,
+    ) {
+        fun toPolicyResult(eligible: List<T>, likes: Map<String, Int>?): PolicyResult<T> = PolicyResult(eligible, hidden, scores, labels, likes, dedupKeys)
+    }
+
+    private fun prepareEvaluation(
+        items: List<T>,
+        rules: Rules,
+        nowMillis: Long,
+        likes: Map<String, Int>?,
+    ): EvaluationContext<T> {
+        val eligible = candidateEligible(items, rules, nowMillis)
         val needsFacts = rules.variables.any { it in BUCKET_FACT_VARIABLES }
-        val needsSeriesBaselines = rules.variables.any { it in SERIES_BASELINE_VARIABLES }
+        val bucketIndex = if (needsFacts) {
+            BucketIndex(
+                items = eligible,
+                number = adapter.number,
+                volume = adapter.volume,
+                group = adapter.group,
+                pages = adapter.pages,
+                partial = adapter.isPartial,
+            )
+        } else {
+            null
+        }
+        val needsSeriesBaselines = rules.variables.any { it in SERIES_BASELINE_VARIABLES && it != "groupChapters" }
         val seriesBaselines = if (needsSeriesBaselines) computeSeriesBaselines(eligible) else null
-        val bindLikes = usesLikes(rules)
-        val hasLabels = rules.labels.isNotEmpty()
+        val groupCounts = if ("groupChapters" in rules.variables) computeGroupCounts(eligible) else null
+        return EvaluationContext(
+            rules = rules,
+            nowMillis = nowMillis,
+            eligible = eligible,
+            bucketIndex = bucketIndex,
+            seriesBaselines = seriesBaselines,
+            groupCounts = groupCounts,
+            likes = likes,
+            bindLikes = usesLikes(rules),
+            hasLabels = rules.labels.isNotEmpty(),
+        )
+    }
 
+    private fun evaluateSlice(context: EvaluationContext<T>, slice: List<T>): SliceResult<T> {
+        val rules = context.rules
+        val frame = rules.newFrame()
         val hidden = HashSet<T>()
-        val scores = HashMap<T, Double>()
+        val scores = HashMap<T, Double>(slice.size)
         val labels = HashMap<T, List<String>>()
+        val dedupKeys = if (rules.hasDedupPolicy) HashMap<T, Any?>() else null
 
-        for (item in eligible) {
+        for (item in slice) {
             frame.clear()
             val bind = guardedBinder(frame, rules.variables)
             adapter.bindFields(item, bind)
-            bind("ageDays", chapterAgeDays(nowMillis, adapter.uploadedAtMillis(item)))
-            if (bindLikes) bind("likes", likes?.get(adapter.id(item)) ?: 0)
-            if (needsFacts) bindFacts(bucketIndex.facts(item), bind)
-            if (seriesBaselines != null) bindSeriesBaselines(seriesBaselines, bind)
+            bind("ageDays", chapterAgeDays(context.nowMillis, adapter.uploadedAtMillis(item)))
+            if (context.bindLikes) bind("likes", context.likes?.get(adapter.id(item)) ?: 0)
+            context.bucketIndex?.let { bindFacts(it.facts(item), bind) }
+            context.seriesBaselines?.let { bindSeriesBaselines(it, bind) }
+            context.groupCounts?.let { counts ->
+                bind("groupChapters", normalizedGroupKey(item)?.let(counts::get))
+            }
 
             if (rules.hides(frame)) {
                 hidden += item
             } else {
                 scores[item] = rules.score(frame)
-                if (hasLabels) labels[item] = rules.matchedLabels(frame)
+                if (context.hasLabels) labels[item] = rules.matchedLabels(frame)
+                if (dedupKeys != null && rules.dedups(frame)) {
+                    if (rules.hasDedupKeyRules) {
+                        rules.dedupKey(frame)?.let { key -> dedupKeys[item] = key }
+                    } else {
+                        dedupKeys[item] = null
+                    }
+                }
             }
         }
+        return SliceResult(hidden, scores, labels, dedupKeys)
+    }
 
-        return PolicyResult(eligible, hidden, scores, labels, likes)
+    private fun mergeSlices(
+        eligible: List<T>,
+        slices: List<SliceResult<T>>,
+        likes: Map<String, Int>?,
+        hasDedupPolicy: Boolean,
+    ): PolicyResult<T> {
+        val hidden = HashSet<T>()
+        val scores = HashMap<T, Double>(eligible.size)
+        val labels = HashMap<T, List<String>>()
+        val dedupKeys = if (hasDedupPolicy) HashMap<T, Any?>() else null
+        for (slice in slices) {
+            hidden.addAll(slice.hidden)
+            scores.putAll(slice.scores)
+            labels.putAll(slice.labels)
+            if (dedupKeys != null && slice.dedupKeys != null) {
+                dedupKeys.putAll(slice.dedupKeys)
+            }
+        }
+        return PolicyResult(eligible, hidden, scores, labels, likes, dedupKeys)
+    }
+
+    private fun normalizedGroupKey(item: T): String? = adapter.group(item)
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?.lowercase(Locale.ROOT)
+
+    private fun computeGroupCounts(items: List<T>): Map<String, Int> {
+        val counts = HashMap<String, Int>()
+        for (item in items) {
+            val key = normalizedGroupKey(item) ?: continue
+            counts[key] = (counts[key] ?: 0) + 1
+        }
+        return counts
     }
 
     /** Filters items through the candidate rules, binding only candidate variables. */

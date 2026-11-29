@@ -2,6 +2,7 @@ package keiyoushi.lib.chapterpolicy
 
 import keiyoushi.lib.selexpr.SelExpr
 import keiyoushi.lib.selexpr.VariableType
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -333,5 +334,79 @@ class ChapterPolicyTest {
         val emptyMetrics = policy.evaluate(missingOnly, rules, now)
         // count=1 (1000) + three nulls (-3) => 997.0
         assertEquals(997.0, emptyMetrics.scores[missingOnly[0]]!!, 1e-6)
+    }
+
+    @Test
+    fun `groupChapters isVolume keep dedup dedupKey deduplicateByKey and evaluateAsync work together`() = runTest {
+        data class Upload(
+            val id: String,
+            val number: Double,
+            val group: String?,
+            val isVolume: Boolean,
+            val pages: Int,
+        )
+
+        val rules = SelExpr.compile(
+            """
+            candidate: pages > 0
+            hide: groupChapters == 1
+            keep: group == 'Official'
+            dedup: not isVolume
+            dedupKey: isVolume ? null : number
+            score: (group == 'Official' ? 100 : 10) + (groupChapters ?? 0)
+            """.trimIndent(),
+            STANDARD_CHAPTER_RULE_VARIABLES,
+        )
+        val policy = ChapterPolicy(
+            variables = STANDARD_CHAPTER_RULE_VARIABLES,
+            adapter = ChapterAdapter<Upload>(
+                id = { it.id },
+                number = { it.number },
+                volume = { null },
+                group = { it.group },
+                pages = { it.pages },
+                isPartial = { false },
+                uploadedAtMillis = { null },
+                bindFields = { item, bind ->
+                    bind("number", item.number)
+                    bind("group", item.group)
+                    bind("isVolume", item.isVolume)
+                    bind("pages", item.pages)
+                },
+            ),
+        )
+
+        val official0 = Upload("off-0", 0.0, "Official", isVolume = false, pages = 20) // groupChapters=1 -> kept!
+        val sniper0 = Upload("snp-0", 0.0, "Sniper", isVolume = false, pages = 20) // groupChapters=1 -> hidden!
+        val bulkA1 = Upload("a1", 1.0, "Bulk", isVolume = false, pages = 20) // groupChapters=2 -> visible
+        val bulkA2 = Upload("a2", 2.0, "Bulk", isVolume = false, pages = 20)
+        val vol1 = Upload("v1", 1.0, "Official", isVolume = true, pages = 180) // isVolume=true -> dedup:false
+        val ungrouped = Upload("u", 3.0, null, isVolume = false, pages = 15) // groupChapters=null
+        val many = (10..80).map { Upload("m-$it", it.toDouble(), "Bulk", isVolume = false, pages = 15) }
+
+        val input = listOf(official0, sniper0, bulkA1, bulkA2, vol1, ungrouped) + many
+        val syncResult = policy.evaluate(input, rules, now)
+        val asyncResult = policy.evaluateAsync(input, rules, now)
+
+        assertEquals(syncResult.hidden, asyncResult.hidden)
+        assertEquals(syncResult.scores, asyncResult.scores)
+        assertEquals(syncResult.dedupKeys, asyncResult.dedupKeys)
+        assertTrue(sniper0 in asyncResult.hidden)
+        assertFalse(official0 in asyncResult.hidden)
+        val dedupKeys = requireNotNull(asyncResult.dedupKeys)
+        assertFalse(vol1 in dedupKeys)
+        assertEquals(0.0, dedupKeys[official0])
+
+        val merged = deduplicateByKey(
+            items = asyncResult.visible,
+            keyOf = { item -> dedupKeys[item] },
+            winnerComparator = Comparator { l, r ->
+                ChapterSelection.compareScoresDescending(asyncResult.scores.getValue(l), asyncResult.scores.getValue(r))
+            },
+        )
+        assertTrue(official0 in merged)
+        assertTrue(vol1 in merged)
+        assertTrue(ungrouped in merged)
+        assertEquals(input.size - 1, merged.size)
     }
 }

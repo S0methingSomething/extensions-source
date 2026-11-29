@@ -120,3 +120,27 @@ public fun <T> filterCopies(
         }
     return visibleUploads.filterNot { it in copies }
 }
+
+/**
+ * Deduplicates [items] by [keyOf], leaving items with a `null` key unmerged
+ * while preserving original order and picking the best item per key using [winnerComparator].
+ */
+public fun <T> deduplicateByKey(
+    items: List<T>,
+    keyOf: (T) -> Any?,
+    winnerComparator: Comparator<T>,
+): List<T> {
+    if (items.size <= 1) return items
+    val buckets = LinkedHashMap<Any, MutableList<T>>(items.size)
+    for (item in items) {
+        val key = keyOf(item)
+        if (key == null) {
+            buckets[Any()] = mutableListOf(item)
+        } else {
+            buckets.getOrPut(key) { ArrayList(2) }.add(item)
+        }
+    }
+    return buckets.values.mapNotNull { group ->
+        if (group.size == 1) group[0] else group.minWithOrNull(winnerComparator)
+    }
+}

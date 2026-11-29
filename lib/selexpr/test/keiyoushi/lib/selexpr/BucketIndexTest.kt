@@ -233,4 +233,39 @@ class BucketIndexTest {
         assertFalse(gapFacts.hasPrevChapter)
         assertFalse(gapFacts.hasNextChapter)
     }
+
+    @Test
+    fun `chapter zero and zero-point-five are indexed with chapter 1 neighbor`() {
+        val ch0 = Chapter(0.0, "1", "Group A", 12, false)
+        val ch0Alt = Chapter(0.0, "1", "Group B", 12, false)
+        val ch0p5 = Chapter(0.5, "1", "Group A", 6, false)
+        val ch1 = Chapter(1.0, "1", "Group A", 20, false)
+        val neg = Chapter(-1.0, "1", "Group A", 5, false)
+
+        val index = index(listOf(ch0, ch0Alt, ch0p5, ch1, neg))
+
+        val f0 = index.facts(ch0)
+        assertFalse(f0.isDecimal)
+        assertTrue(f0.fullExists)
+        assertTrue(f0.fullSameGroup)
+        assertEquals(2, f0.sameNumberCount)
+        assertEquals(2, f0.sameNumberGroups)
+        assertFalse(f0.hasPrevChapter)
+        assertTrue(f0.hasNextChapter)
+
+        val f0p5 = index.facts(ch0p5)
+        assertTrue(f0p5.isDecimal)
+        assertEquals(1, f0p5.parts)
+        assertTrue(f0p5.fullExists)
+        assertTrue(f0p5.fullSameGroup)
+        assertEquals(12, f0p5.fullPages)
+        assertEquals(6, f0p5.decimalPagesSum)
+        assertTrue(f0p5.hasNextChapter)
+
+        val f1 = index.facts(ch1)
+        assertTrue(f1.hasPrevChapter)
+
+        // Negative chapters remain excluded.
+        assertFalse(index.facts(neg).fullExists)
+    }
 }

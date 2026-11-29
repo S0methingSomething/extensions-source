@@ -5,7 +5,9 @@ import eu.kanade.tachiyomi.source.model.SManga
 import keiyoushi.lib.chapterpolicy.ChapterAdapter
 import keiyoushi.lib.chapterpolicy.ChapterPolicy
 import keiyoushi.lib.chapterpolicy.ChapterSelection
+import keiyoushi.lib.chapterpolicy.PolicyResult
 import keiyoushi.lib.chapterpolicy.STANDARD_CHAPTER_RULE_VARIABLES
+import keiyoushi.lib.chapterpolicy.deduplicateByKey
 import keiyoushi.lib.chapterpolicy.formatChapterLabels
 import keiyoushi.lib.selexpr.Rules
 import keiyoushi.lib.selexpr.VariableType
@@ -95,7 +97,6 @@ private val SERIES_TYPES = setOf("Manga", "Manhwa", "Manhua", "OEL")
 
 internal fun selectFinalChapters(
     uploads: List<MangaDotUpload>,
-    deduplicate: Boolean,
     rules: Rules?,
     title: String,
     preferredScanlators: List<String>,
@@ -105,35 +106,79 @@ internal fun selectFinalChapters(
     chapterFactory: () -> SChapter = SChapter::create,
 ): List<SChapter> {
     if (uploads.isEmpty()) return emptyList()
-
-    val specializedRules = rules?.specialize(
-        DEFAULT_SERIES_CONSTANTS + seriesConstants + mapOf(
-            "title" to title,
-            "preferredScanlators" to preferredScanlators,
-            // Ported toonkotsu rules expect preferredGroups / preferredSources.
-            "preferredGroups" to preferredScanlators,
-            "preferredSources" to emptyList<String>(),
-        ),
-    )
-
     val groupRank: (MangaDotUpload) -> Int? = { upload ->
         ChapterSelection.preferredRank(preferredScanlators) { upload.matchesGroup(it) }
     }
-    val policy = ChapterPolicy(
-        variables = CHAPTER_RULE_VARIABLES,
-        adapter = chapterAdapter(groupRank),
-    )
-    val report = policy.evaluate(
+    val specializedRules = specializeRules(rules, title, preferredScanlators, seriesConstants)
+    val report = ChapterPolicy(CHAPTER_RULE_VARIABLES, chapterAdapter(groupRank)).evaluate(
         items = uploads,
         rules = specializedRules,
         nowMillis = now.toEpochMilliseconds(),
     )
+    return finalizeChapters(report, groupRank, labelTemplate, chapterFactory)
+}
 
-    val keptUploads = if (deduplicate) {
-        deduplicateUploads(
-            visible = report.visible,
-            scores = if (specializedRules == null) null else report.scores,
-            groupRank = groupRank,
+internal suspend fun selectFinalChaptersAsync(
+    uploads: List<MangaDotUpload>,
+    rules: Rules?,
+    title: String,
+    preferredScanlators: List<String>,
+    labelTemplate: String = "",
+    now: Instant = Clock.System.now(),
+    seriesConstants: Map<String, Any?> = emptyMap(),
+    chapterFactory: () -> SChapter = SChapter::create,
+): List<SChapter> {
+    if (uploads.isEmpty()) return emptyList()
+    val groupRank: (MangaDotUpload) -> Int? = { upload ->
+        ChapterSelection.preferredRank(preferredScanlators) { upload.matchesGroup(it) }
+    }
+    val specializedRules = specializeRules(rules, title, preferredScanlators, seriesConstants)
+    val report = ChapterPolicy(CHAPTER_RULE_VARIABLES, chapterAdapter(groupRank)).evaluateAsync(
+        items = uploads,
+        rules = specializedRules,
+        nowMillis = now.toEpochMilliseconds(),
+    )
+    return finalizeChapters(report, groupRank, labelTemplate, chapterFactory)
+}
+
+private fun specializeRules(
+    rules: Rules?,
+    title: String,
+    preferredScanlators: List<String>,
+    seriesConstants: Map<String, Any?>,
+): Rules? = rules?.specialize(
+    DEFAULT_SERIES_CONSTANTS + seriesConstants + mapOf(
+        "title" to title,
+        "preferredScanlators" to preferredScanlators,
+        // Ported toonkotsu rules expect preferredGroups / preferredSources.
+        "preferredGroups" to preferredScanlators,
+        "preferredSources" to emptyList<String>(),
+    ),
+)
+
+private fun finalizeChapters(
+    report: PolicyResult<MangaDotUpload>,
+    groupRank: (MangaDotUpload) -> Int?,
+    labelTemplate: String,
+    chapterFactory: () -> SChapter,
+): List<SChapter> {
+    val policyDedupKeys = report.dedupKeys
+    val keptUploads = if (policyDedupKeys != null) {
+        val winnerComparator = Comparator<MangaDotUpload> { l, r ->
+            ChapterSelection.compareScoresDescending(report.scores.getValue(l), report.scores.getValue(r))
+                .takeIf { it != 0 }
+                ?: ChapterSelection.compareNullableRanks(groupRank(l), groupRank(r))
+        }
+        deduplicateByKey(
+            items = report.visible,
+            keyOf = { upload ->
+                if (upload in policyDedupKeys) {
+                    policyDedupKeys[upload] ?: defaultDedupKey(upload)
+                } else {
+                    null
+                }
+            },
+            winnerComparator = winnerComparator,
         )
     } else {
         report.visible
@@ -154,32 +199,9 @@ internal fun selectFinalChapters(
     return finalChapters
 }
 
-private fun deduplicateUploads(
-    visible: List<MangaDotUpload>,
-    scores: Map<MangaDotUpload, Double>?,
-    groupRank: (MangaDotUpload) -> Int?,
-): List<MangaDotUpload> {
-    val winnerComparator = Comparator<MangaDotUpload> { l, r ->
-        val scoreCmp = if (scores != null) {
-            ChapterSelection.compareScoresDescending(scores.getValue(l), scores.getValue(r))
-        } else {
-            0
-        }
-        scoreCmp.takeIf { it != 0 }
-            ?: ChapterSelection.compareNullableRanks(groupRank(l), groupRank(r))
-    }
-
-    return visible.groupBy { upload ->
-        val number = upload.number
-        if (!upload.isVolume && number != null && number > 0f) {
-            number
-        } else {
-            // Keep volumes and non-positive chapters unmerged by assigning a unique key.
-            upload
-        }
-    }.mapNotNull { (_, group) ->
-        if (group.size == 1) group.first() else group.minWithOrNull(winnerComparator)
-    }
+private fun defaultDedupKey(upload: MangaDotUpload): Any? {
+    val number = upload.number ?: return null
+    return if (!upload.isVolume && number >= 0f) number.toCleanDouble() else null
 }
 
 private fun Float.toCleanDouble(): Double = toString().toDouble()
@@ -203,6 +225,7 @@ private fun chapterAdapter(
         bind("volume", upload.volume?.toCleanDouble())
         bind("pages", upload.pageCount)
         bind("partial", false)
+        bind("isVolume", upload.isVolume)
         bind("groupRank", groupRank(upload))
         // Ported toonkotsu stubs kept null/neutral so copied rules' own null guards pass.
         bind("slug", null)

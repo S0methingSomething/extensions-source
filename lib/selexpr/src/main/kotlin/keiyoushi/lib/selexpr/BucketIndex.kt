@@ -157,8 +157,8 @@ public class BucketIndex<T>(
 
         fun addUpload(item: T) {
             val chapterNumber = number(item) ?: return
+            if (!chapterNumber.isFinite() || chapterNumber < 0.0) return
             val integerPart = chapterNumber.toInt()
-            if (integerPart <= 0) return
 
             val volumeId = volume(item)?.let { raw ->
                 val trimmed = raw.trim()

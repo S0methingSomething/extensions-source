@@ -2,6 +2,7 @@ package keiyoushi.lib.selexpr
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -977,5 +978,93 @@ class SelExprTest {
         val floatFrame = floatRules.newFrame()
         floatFrame.set("number", 12.005f)
         assertEquals(0.005, floatRules.score(floatFrame), 1e-9)
+    }
+
+    @Test
+    fun `keep dedup and dedupKey directives support when allow explain specialize and typed errors`() {
+        val schema = mapOf(
+            "group" to VariableType.STRING,
+            "isVolume" to VariableType.BOOLEAN,
+            "number" to VariableType.NUMBER,
+            "volume" to VariableType.NUMBER,
+            "seriesSlug" to VariableType.STRING,
+            "groupChapters" to VariableType.NUMBER,
+        )
+
+        assertThrows(SelExprException::class.java) {
+            SelExpr.compile("candidate: groupChapters >= 2", schema)
+        }
+        assertThrows(SelExprException::class.java) {
+            SelExpr.compile("dedupKey: isVolume", schema)
+        }
+
+        val rules = SelExpr.compile(
+            """
+            hide 'tiny-group': groupChapters < 2
+            keep('official-safe'): group == 'Official'
+            dedup('std-dedup'): not isVolume
+            when seriesSlug == 'omnibus' {
+                allow 'std-dedup': true
+            }
+            dedupKey('default-key'): number
+            when seriesSlug == 'per-vol' {
+                dedupKey: volume + ':' + number
+            }
+            when isVolume {
+                dedupKey: null
+            }
+            """.trimIndent(),
+            schema,
+        )
+
+        assertTrue(rules.hasDedupRules)
+        assertTrue(rules.hasDedupKeyRules)
+        assertTrue(rules.hasDedupPolicy)
+        assertTrue(rules.policyDependsOn("groupChapters"))
+
+        val keptBindings = mapOf(
+            "group" to "Official",
+            "isVolume" to false,
+            "number" to 0.0,
+            "volume" to 1.0,
+            "seriesSlug" to "per-vol",
+            "groupChapters" to 1,
+        )
+        assertFalse(rules.hides(keptBindings))
+        assertTrue(rules.keeps(keptBindings))
+        assertTrue(rules.dedups(keptBindings))
+        assertEquals("1.0:0.0", rules.dedupKey(keptBindings))
+
+        val explanation = rules.explain(keptBindings)
+        assertFalse(explanation.hidden)
+        assertTrue(explanation.kept)
+        assertTrue(explanation.dedup)
+        assertEquals("1.0:0.0", explanation.dedupKey)
+        assertTrue(explanation.rules.any { it.kind == RuleKind.KEEP && it.fired })
+        assertTrue(explanation.rules.any { it.kind == RuleKind.DEDUP && it.fired })
+        assertTrue(explanation.rules.any { it.kind == RuleKind.DEDUP_KEY && it.fired })
+
+        val volumeBindings = keptBindings + mapOf("isVolume" to true)
+        assertFalse(rules.dedups(volumeBindings))
+        assertNull(rules.dedupKey(volumeBindings))
+
+        val omnibusSpecialized = rules.specialize(mapOf("seriesSlug" to "omnibus"))
+        val omniFrame = omnibusSpecialized.newFrame()
+        omniFrame.set("group", "Anon")
+        omniFrame.set("isVolume", false)
+        omniFrame.set("number", 5.0)
+        omniFrame.set("groupChapters", 1)
+        assertTrue(omnibusSpecialized.hides(omniFrame))
+        assertFalse(omnibusSpecialized.dedups(omniFrame))
+        assertEquals(5.0, omnibusSpecialized.dedupKey(omniFrame))
+
+        // dedupKey-only policy implies dedup when key is non-null and normalizes -0.0 -> 0.0.
+        val keyOnly = SelExpr.compile("dedupKey: isVolume ? null : number", schema)
+        assertFalse(keyOnly.hasDedupRules)
+        assertTrue(keyOnly.hasDedupKeyRules)
+        assertTrue(keyOnly.hasDedupPolicy)
+        assertTrue(keyOnly.dedups(mapOf("isVolume" to false, "number" to -0.0)))
+        assertEquals(0.0, keyOnly.dedupKey(mapOf("isVolume" to false, "number" to -0.0)))
+        assertFalse(keyOnly.dedups(mapOf("isVolume" to true, "number" to 1.0)))
     }
 }

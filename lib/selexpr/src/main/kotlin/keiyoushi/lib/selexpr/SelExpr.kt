@@ -79,3 +79,18 @@ public object SelExpr {
         return false
     }
 }
+
+internal fun Rules.bindFrame(bindings: Map<String, Any?>): EvaluationFrame = newFrame().apply {
+    program.variableSlots.forEach { (name, _) ->
+        if (bindings.containsKey(name)) set(name, bindings[name])
+    }
+}
+
+/** True when any keep rule matches [bindings]. */
+public fun Rules.keeps(bindings: Map<String, Any?>): Boolean = keeps(bindFrame(bindings))
+
+/** True when deduplication applies to [bindings]. */
+public fun Rules.dedups(bindings: Map<String, Any?>): Boolean = dedups(bindFrame(bindings))
+
+/** Evaluates the active `dedupKey:` rule for [bindings], or returns null. */
+public fun Rules.dedupKey(bindings: Map<String, Any?>): Any? = dedupKey(bindFrame(bindings))

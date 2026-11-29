@@ -440,6 +440,28 @@ internal class HideRule(
     val rawExpression: ExprNode = expression,
 )
 
+internal class KeepRule(
+    val expression: ExprNode,
+    val id: String? = null,
+    val description: String? = null,
+    val rawExpression: ExprNode = expression,
+)
+
+internal class DedupRule(
+    val expression: ExprNode,
+    val id: String? = null,
+    val description: String? = null,
+    val rawExpression: ExprNode = expression,
+)
+
+internal class DedupKeyRule(
+    val gate: ExprNode?,
+    val expression: ExprNode,
+    val id: String? = null,
+    val description: String? = null,
+    val rawExpression: ExprNode = expression,
+)
+
 internal class CandidateRule(
     val expression: ExprNode,
     val id: String? = null,
@@ -455,6 +477,12 @@ internal class LabelRule(
 
 private const val MATCHER_CACHE_ENTRIES = 64
 
+internal class PolicyDirectives(
+    val keepRules: List<KeepRule> = emptyList(),
+    val dedupRules: List<DedupRule> = emptyList(),
+    val dedupKeyRules: List<DedupKeyRule> = emptyList(),
+)
+
 internal class Program(
     val factory: NodeFactory,
     val bindings: List<BindingNode>,
@@ -463,14 +491,15 @@ internal class Program(
     val candidateRules: List<CandidateRule>,
     val labelRules: List<LabelRule> = emptyList(),
     val variables: Set<String>,
-    val variableSlots: Map<String, Int>,
+    val directives: PolicyDirectives = PolicyDirectives(),
 ) {
+    val keepRules: List<KeepRule> get() = directives.keepRules
+    val dedupRules: List<DedupRule> get() = directives.dedupRules
+    val dedupKeyRules: List<DedupKeyRule> get() = directives.dedupKeyRules
     val nodeCount: Int get() = factory.nodeCount
     val matcherCount: Int get() = factory.matcherCount()
-    val variableNames: Array<String> = variableSlots.entries
-        .sortedBy { it.value }
-        .map { it.key }
-        .toTypedArray()
+    val variableNames: Array<String> = variables.sorted().toTypedArray()
+    val variableSlots: Map<String, Int> = variableNames.withIndex().associate { (index, name) -> name to index }
 }
 
 /** A dense, reusable binding frame for one compiled rule set. */
@@ -598,6 +627,15 @@ public class Rules internal constructor(internal val program: Program) {
     public val candidateVariables: Set<String>
         get() = program.candidateRules.flatMapTo(mutableSetOf()) { it.expression.hostVariables }
 
+    /** True when any `dedup:` rule is compiled into this policy. */
+    public val hasDedupRules: Boolean get() = program.dedupRules.isNotEmpty()
+
+    /** True when any `dedupKey:` rule is compiled into this policy. */
+    public val hasDedupKeyRules: Boolean get() = program.dedupKeyRules.isNotEmpty()
+
+    /** True when policy-driven deduplication (`dedup:` or `dedupKey:`) is configured. */
+    public val hasDedupPolicy: Boolean get() = hasDedupRules || hasDedupKeyRules
+
     /** Creates a reusable frame with dense slots for the referenced variables. */
     public fun newFrame(): EvaluationFrame = EvaluationFrame(
         slots = program.variableSlots,
@@ -671,8 +709,29 @@ public class Rules internal constructor(internal val program: Program) {
         return hides(frame)
     }
 
-    /** True when any hide rule matches the frame. */
-    public fun hides(frame: EvaluationFrame): Boolean = program.hideRules.any { Values.isTruthy(evaluate(it.expression, frame)) }
+    /** True when any hide rule matches and no keep rule overrides it. */
+    public fun hides(frame: EvaluationFrame): Boolean = program.hideRules.any { Values.isTruthy(evaluate(it.expression, frame)) } && !keeps(frame)
+
+    /** True when any keep rule matches the frame. */
+    public fun keeps(frame: EvaluationFrame): Boolean = program.keepRules.any { Values.isTruthy(evaluate(it.expression, frame)) }
+
+    /** True when policy deduplication applies to the frame. */
+    public fun dedups(frame: EvaluationFrame): Boolean = when {
+        program.dedupRules.isNotEmpty() -> program.dedupRules.any { Values.isTruthy(evaluate(it.expression, frame)) }
+        program.dedupKeyRules.isNotEmpty() -> dedupKey(frame) != null
+        else -> false
+    }
+
+    /** Evaluates the last active `dedupKey:` rule for the frame, or returns null. */
+    public fun dedupKey(frame: EvaluationFrame): Any? {
+        var result: Any? = null
+        for (rule in program.dedupKeyRules) {
+            if (rule.gate == null || Values.isTruthy(evaluate(rule.gate, frame))) {
+                result = normalizeDedupKey(evaluate(rule.expression, frame))
+            }
+        }
+        return result
+    }
 
     /** True when all candidate rules match the bindings. */
     public fun candidates(bindings: Map<String, Any?>): Boolean {
@@ -714,80 +773,44 @@ public class Rules internal constructor(internal val program: Program) {
 
     /**
      * Explains the complete rule set outcome from a reusable [frame]: the final
-     * score/hide/candidate/label results, the winning tier, every rule's
+     * score/hide/keep/dedup/candidate/label results, the winning tier, every rule's
      * outcome (with id, description and weight) and its score contribution.
      * Debugging aid — the hot-path score()/hides() calls stay allocation-free.
      */
     public fun explain(frame: EvaluationFrame): Explanation {
         val traces = mutableListOf<RuleTrace>()
-        var total = 0.0
-        var winnerIndex = -1
-        var winnerWeight = Double.NEGATIVE_INFINITY
-        var winnerId: String? = null
-        var winnerDescription: String? = null
-        var hidden = false
+        val (score, winningTier) = explainScoreRules(program.scoreRules, { evaluate(it, frame) }, traces)
+        var rawHidden = false
+        var kept = false
+        var dedupMatched = false
+        var dedupKey: Any? = null
         var candidate = true
         val matched = mutableListOf<String>()
-
-        fun scoreValue(node: ExprNode): Double = when (val result = evaluate(node, frame)) {
-            null -> 0.0
-            is Number -> result.toDouble()
-            else -> throw SelExprException("Expected a numeric score")
-        }
-
-        for (rule in program.scoreRules) {
-            val rawHeld = when (rule.kind) {
-                ScoreRuleKind.EXACT -> scoreValue(rule.rawExpression).let { !it.isNaN() && it != 0.0 }
-                ScoreRuleKind.FIXED,
-                ScoreRuleKind.TIER,
-                ScoreRuleKind.VETO,
-                -> Values.isTruthy(evaluate(rule.rawExpression, frame))
-            }
-            val fired = Values.isTruthy(evaluate(rule.expression, frame))
-            val suppressed = rawHeld && !fired
-            when (rule.kind) {
-                ScoreRuleKind.EXACT -> {
-                    val contribution = scoreValue(rule.expression).let { if (it.isNaN()) 0.0 else it }
-                    total += contribution
-                    traces += RuleTrace(rule.id, rule.description, RuleKind.SCORE, null, null, contribution, contribution != 0.0, suppressed)
-                }
-                ScoreRuleKind.FIXED -> {
-                    val contribution = if (fired) rule.weight!! else 0.0
-                    total += contribution
-                    traces += RuleTrace(rule.id, rule.description, RuleKind.FIXED, null, rule.weight, contribution, fired, suppressed)
-                }
-                ScoreRuleKind.TIER -> {
-                    // Strict > keeps the earliest declared tier on weight ties, matching score().
-                    val isWinner = fired && rule.weight!! > winnerWeight
-                    if (isWinner) {
-                        winnerWeight = rule.weight
-                        winnerIndex = traces.size
-                        winnerId = rule.id
-                        winnerDescription = rule.description
-                    }
-                    traces += RuleTrace(rule.id, rule.description, RuleKind.TIER, null, rule.weight, if (isWinner) rule.weight else 0.0, fired, suppressed)
-                }
-                ScoreRuleKind.VETO -> {
-                    val contribution = if (fired) rule.weight!! else 0.0
-                    total += contribution
-                    traces += RuleTrace(rule.id, rule.description, RuleKind.VETO, null, rule.weight, contribution, fired, suppressed)
-                }
-            }
-        }
-        // A later, heavier tier displaces an earlier provisional winner.
-        for (index in traces.indices) {
-            val trace = traces[index]
-            if (trace.kind == RuleKind.TIER && index != winnerIndex) {
-                traces[index] = trace.copy(contribution = 0.0)
-            }
-        }
-        if (winnerIndex >= 0) total += winnerWeight
 
         for (rule in program.hideRules) {
             val rawHeld = Values.isTruthy(evaluate(rule.rawExpression, frame))
             val fired = Values.isTruthy(evaluate(rule.expression, frame))
-            if (fired) hidden = true
+            if (fired) rawHidden = true
             traces += RuleTrace(rule.id, rule.description, RuleKind.HIDE, null, null, null, fired, rawHeld && !fired)
+        }
+        for (rule in program.keepRules) {
+            val rawHeld = Values.isTruthy(evaluate(rule.rawExpression, frame))
+            val fired = Values.isTruthy(evaluate(rule.expression, frame))
+            if (fired) kept = true
+            traces += RuleTrace(rule.id, rule.description, RuleKind.KEEP, null, null, null, fired, rawHeld && !fired)
+        }
+        for (rule in program.dedupRules) {
+            val rawHeld = Values.isTruthy(evaluate(rule.rawExpression, frame))
+            val fired = Values.isTruthy(evaluate(rule.expression, frame))
+            if (fired) dedupMatched = true
+            traces += RuleTrace(rule.id, rule.description, RuleKind.DEDUP, null, null, null, fired, rawHeld && !fired)
+        }
+        for (rule in program.dedupKeyRules) {
+            val rawValue = normalizeDedupKey(evaluate(rule.rawExpression, frame))
+            val active = rule.gate == null || Values.isTruthy(evaluate(rule.gate, frame))
+            val activeValue = if (active) normalizeDedupKey(evaluate(rule.expression, frame)) else null
+            if (active) dedupKey = activeValue
+            traces += RuleTrace(rule.id, rule.description, RuleKind.DEDUP_KEY, null, null, null, active && activeValue != null, !active && rawValue != null)
         }
         for (rule in program.candidateRules) {
             val rawHeld = Values.isTruthy(evaluate(rule.rawExpression, frame))
@@ -802,15 +825,21 @@ public class Rules internal constructor(internal val program: Program) {
             traces += RuleTrace(null, null, RuleKind.LABEL, rule.label, null, null, fired, rawHeld && !fired)
         }
 
-        // Opposite infinities across rules cancel to NaN; keep scores orderable.
-        val score = if (total.isNaN()) 0.0 else total
+        val dedup = when {
+            program.dedupRules.isNotEmpty() -> dedupMatched
+            program.dedupKeyRules.isNotEmpty() -> dedupKey != null
+            else -> false
+        }
         return Explanation(
             score = score,
-            hidden = hidden,
+            hidden = rawHidden && !kept,
             candidate = candidate,
             labels = matched,
-            winningTier = if (winnerIndex >= 0) TierTrace(winnerId, winnerDescription, winnerWeight) else null,
+            winningTier = winningTier,
             rules = traces,
+            kept = kept,
+            dedup = dedup,
+            dedupKey = dedupKey,
         )
     }
 
@@ -822,6 +851,16 @@ public class Rules internal constructor(internal val program: Program) {
 
     /** True when any label expression references [variable]. */
     public fun labelDependsOn(variable: String): Boolean = program.labelRules.any { variable in it.expression.hostVariables }
+
+    /** True when any non-candidate rule expression references [variable]. */
+    public fun policyDependsOn(variable: String): Boolean = scoreDependsOn(variable) ||
+        hideDependsOn(variable) ||
+        labelDependsOn(variable) ||
+        program.keepRules.any { variable in it.expression.hostVariables } ||
+        program.dedupRules.any { variable in it.expression.hostVariables } ||
+        program.dedupKeyRules.any {
+            variable in it.expression.hostVariables || it.gate?.let { gate -> variable in gate.hostVariables } == true
+        }
 
     /** Partially evaluates constants and folds branches that become constant. */
     public fun specialize(constants: Map<String, Any?>): Rules {
@@ -842,6 +881,22 @@ public class Rules internal constructor(internal val program: Program) {
             val raw = if (old.rawExpression === old.expression) expression else specializer.specialize(old.rawExpression)
             HideRule(expression, old.id, old.description, raw)
         }
+        val keepRules = program.keepRules.map { old ->
+            val expression = specializer.specialize(old.expression)
+            val raw = if (old.rawExpression === old.expression) expression else specializer.specialize(old.rawExpression)
+            KeepRule(expression, old.id, old.description, raw)
+        }
+        val dedupRules = program.dedupRules.map { old ->
+            val expression = specializer.specialize(old.expression)
+            val raw = if (old.rawExpression === old.expression) expression else specializer.specialize(old.rawExpression)
+            DedupRule(expression, old.id, old.description, raw)
+        }
+        val dedupKeyRules = program.dedupKeyRules.map { old ->
+            val gate = old.gate?.let(specializer::specialize)
+            val expression = specializer.specialize(old.expression)
+            val raw = if (old.rawExpression === old.expression) expression else specializer.specialize(old.rawExpression)
+            DedupKeyRule(gate, expression, old.id, old.description, raw)
+        }
         val candidateRules = program.candidateRules.map { old ->
             val expression = specializer.specialize(old.expression)
             val raw = if (old.rawExpression === old.expression) expression else specializer.specialize(old.rawExpression)
@@ -855,12 +910,28 @@ public class Rules internal constructor(internal val program: Program) {
         val variables = buildSet {
             scoreRules.forEach { addAll(it.expression.hostVariables) }
             hideRules.forEach { addAll(it.expression.hostVariables) }
+            keepRules.forEach { addAll(it.expression.hostVariables) }
+            dedupRules.forEach { addAll(it.expression.hostVariables) }
+            dedupKeyRules.forEach {
+                it.gate?.let { gate -> addAll(gate.hostVariables) }
+                addAll(it.expression.hostVariables)
+            }
             candidateRules.forEach { addAll(it.expression.hostVariables) }
             labelRules.forEach { addAll(it.expression.hostVariables) }
         }
-        val slots = variables.sorted().withIndex().associate { (index, name) -> name to index }
         factory.finishMatchers()
-        return Rules(Program(factory, bindings, scoreRules, hideRules, candidateRules, labelRules, variables, slots))
+        return Rules(
+            Program(
+                factory = factory,
+                bindings = bindings,
+                scoreRules = scoreRules,
+                hideRules = hideRules,
+                candidateRules = candidateRules,
+                labelRules = labelRules,
+                variables = variables,
+                directives = PolicyDirectives(keepRules, dedupRules, dedupKeyRules),
+            ),
+        )
     }
 
     private fun evaluate(node: ExprNode, frame: EvaluationFrame): Any? {

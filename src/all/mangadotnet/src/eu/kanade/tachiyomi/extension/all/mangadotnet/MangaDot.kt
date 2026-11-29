@@ -543,7 +543,6 @@ abstract class MangaDot :
         fetchSeriesContext: suspend () -> Map<String, Any?>?,
     ): List<SChapter> = coroutineScope {
         val mode = chapterModePref()
-        val deduplicate = preferences.getBoolean(DEDUPLICATE_CHAPTERS, false)
 
         val chaptersDeferred = async {
             if (mode != "volumes") {
@@ -578,9 +577,8 @@ abstract class MangaDot :
 
         val seriesContext = fetchSeriesContext() ?: seriesScoringContext(manga)
 
-        selectFinalChapters(
+        selectFinalChaptersAsync(
             uploads = allUploads,
-            deduplicate = deduplicate,
             rules = chapterRules(),
             title = seriesContext["title"] as? String ?: manga.title,
             preferredScanlators = commaList(PREFERRED_SCANLATORS, DEFAULT_PREFERRED_SCANLATORS),
@@ -756,14 +754,6 @@ abstract class MangaDot :
         }
         screen.addPreference(chapterModePref)
 
-        val dedupeSwitch = SwitchPreferenceCompat(screen.context).apply {
-            key = DEDUPLICATE_CHAPTERS
-            title = "Deduplicate Chapters"
-            summary = "Keep only one version of each chapter, preferring higher-scored and prioritized scanlators."
-            setDefaultValue(false)
-        }
-        screen.addPreference(dedupeSwitch)
-
         val priorityPref = EditTextPreference(screen.context).apply {
             key = PREFERRED_SCANLATORS
             title = "Scanlator Priority"
@@ -779,15 +769,15 @@ abstract class MangaDot :
         val rulesPref = EditTextPreference(screen.context).apply {
             key = CHAPTER_RULES
             title = "Chapter scoring rules"
-            summary = "The whole chapter policy, one rule per line: `score:`, `hide:`, `candidate:`, `label '<Text>':`, " +
-                "`tier(<points>):`, `veto(<points>):`, `<points>:` or `let <name> =` followed by an expression. " +
-                "`hide:` and `label` apply in all modes; when deduplicating, the highest-scoring copy wins and ties fall back to scanlator priority."
+            summary = "The whole chapter policy, one rule per line: `score:`, `hide:`, `keep:`, `dedup:`, `dedupKey:`, " +
+                "`candidate:`, `label '<Text>':`, `tier(<points>):`, `veto(<points>):`, `<points>:` or `let <name> =` followed by an expression. " +
+                "`keep:` overrides `hide:`; `dedup:` / `dedupKey:` control chapter deduplication (highest score wins, ties use scanlator priority)."
             dialogTitle = "Chapter scoring rules"
             dialogMessage = """
                 Available values:
-                Chapters: scanlator (alias: group), chapter, number, volume, ageDays, title, source, pages, partial
+                Chapters: scanlator (alias: group), chapter, number, volume, ageDays, title, source, pages, partial, isVolume
                 Series: genres, status, type, year, originalLanguage, seriesSlug
-                Series baselines: seriesChapterCount, seriesMedianPages, seriesMedianWidth, seriesMedianMbPerPage
+                Series baselines: seriesChapterCount, seriesMedianPages, seriesMedianWidth, seriesMedianMbPerPage, groupChapters
                 Preferences: preferredScanlators, preferredGroups (same list), groupRank, preferredSources, sourceRank
                 Ported-rule stubs (null/neutral): slug, isAlt, size, width, likes
                 Bucket facts: isDecimal, parts, bucketParts, fullExists, fullSameGroup, fullExistsAnyVolume, fullPages, fullSameGroupPages, decimalPagesSum, isCleanBody, sameNumberCount, sameNumberGroups, hasPrevChapter, hasNextChapter
@@ -993,7 +983,6 @@ private const val EXCLUDE_GENRE_PREF = "pref_exclude_genre"
 private const val EXCLUDE_GENRE_ADULT_PREF = "pref_exclude_genre_adult"
 private const val BROWSE_TYPE_PREF = "pref_browse_type"
 private const val BROWSE_STATUS_PREF = "pref_browse_status"
-private const val DEDUPLICATE_CHAPTERS = "pref_deduplicate_chapters"
 private const val PREFERRED_SCANLATORS = "pref_preferred_scanlators"
 private const val CHAPTER_RULES = "pref_chapter_rules"
 private const val CHAPTER_TITLE_LABELS = "pref_chapter_title_labels"

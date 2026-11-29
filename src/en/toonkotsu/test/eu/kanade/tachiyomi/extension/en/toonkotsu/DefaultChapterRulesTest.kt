@@ -505,4 +505,28 @@ class DefaultChapterRulesTest {
         assertEquals(667.0, customRules.score(frame), 1e-6)
         assertEquals(listOf("Compact"), customRules.matchedLabels(frame))
     }
+
+    @Test
+    fun `toonkotsu schema supports isVolume groupChapters keep dedup and dedupKey`() {
+        val rules = SelExpr.compile(
+            """
+            hide: groupChapters == 1
+            keep: group == 'Official'
+            dedup: not isVolume
+            dedupKey: volume != null ? volume + ':' + number : number
+            """.trimIndent(),
+            CHAPTER_RULE_VARIABLES,
+        )
+
+        val frame = rules.newFrame()
+        frame.set("group", "Official")
+        frame.set("groupChapters", 1)
+        frame.set("isVolume", false)
+        frame.set("volume", 2.0)
+        frame.set("number", 0.0)
+
+        assertFalse(rules.hides(frame))
+        assertTrue(rules.dedups(frame))
+        assertEquals("2.0:0.0", rules.dedupKey(frame))
+    }
 }

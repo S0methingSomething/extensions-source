@@ -7,6 +7,7 @@ import keiyoushi.lib.chapterpolicy.formatChapterLabels
 import keiyoushi.lib.selexpr.Rules
 import keiyoushi.lib.selexpr.SelExpr
 import keiyoushi.lib.selexpr.SelExprException
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import org.junit.After
@@ -72,7 +73,6 @@ class ChapterRulesTest {
 
     private fun selectChapters(
         uploads: List<MangaDotUpload>,
-        deduplicate: Boolean,
         rules: Rules?,
         title: String,
         preferredScanlators: List<String>,
@@ -81,7 +81,6 @@ class ChapterRulesTest {
         seriesConstants: Map<String, Any?> = emptyMap(),
     ): List<SChapter> = selectFinalChapters(
         uploads = uploads,
-        deduplicate = deduplicate,
         rules = rules,
         title = title,
         preferredScanlators = preferredScanlators,
@@ -118,14 +117,14 @@ class ChapterRulesTest {
     )
 
     @Test
-    fun `deduplicated chapters are returned`() {
+    fun `deduplicated chapters are returned when dedup rule is present`() {
         val other = upload(1f, "Other", "other")
         val official = upload(1f, "Official", "official")
+        val rules = SelExpr.compile("dedup: !isVolume", CHAPTER_RULE_VARIABLES)
 
         val result = selectChapters(
             uploads = listOf(other, official),
-            deduplicate = true,
-            rules = null,
+            rules = rules,
             title = "Series",
             preferredScanlators = listOf("Official"),
         )
@@ -139,13 +138,15 @@ class ChapterRulesTest {
         val official = upload(1f, "Official", "official")
         val unofficial = upload(1f, "Unofficial", "unofficial")
         val rules = SelExpr.compile(
-            "score: scanlator == 'Unofficial' ? 10 : 0",
+            """
+                dedup: !isVolume
+                score: scanlator == 'Unofficial' ? 10 : 0
+            """.trimIndent(),
             CHAPTER_RULE_VARIABLES,
         )
 
         val result = selectChapters(
             uploads = listOf(official, unofficial),
-            deduplicate = true,
             rules = rules,
             title = "Series",
             preferredScanlators = listOf("Official"),
@@ -161,6 +162,7 @@ class ChapterRulesTest {
         val tiedA = upload(1f, "Group A", "a")
         val rules = SelExpr.compile(
             """
+                dedup: !isVolume
                 score: scanlator == 'Official' ? -500 : 100
             """.trimIndent(),
             CHAPTER_RULE_VARIABLES,
@@ -168,7 +170,6 @@ class ChapterRulesTest {
 
         val result = selectChapters(
             uploads = listOf(lowOfficial, tiedB, tiedA),
-            deduplicate = true,
             rules = rules,
             title = "Series",
             preferredScanlators = listOf("Official", "Group A", "Group B"),
@@ -178,7 +179,7 @@ class ChapterRulesTest {
     }
 
     @Test
-    fun `hide candidate and label rules apply even when deduplicate is false`() {
+    fun `hide candidate and label rules apply without dedup`() {
         val hidden = upload(1f, "SnowMTL", "snow")
         val filtered = upload(2f, "Bad", "bad", pageCount = 1)
         val keptOfficial = upload(1f, "Official", "official", pageCount = 20)
@@ -194,7 +195,6 @@ class ChapterRulesTest {
 
         val result = selectChapters(
             uploads = listOf(hidden, filtered, keptOfficial, keptAlt),
-            deduplicate = false,
             rules = rules,
             title = "Series",
             preferredScanlators = emptyList(),
@@ -217,6 +217,7 @@ class ChapterRulesTest {
         val upload = upload(1f, "Official", "official")
         val rules = SelExpr.compile(
             """
+                dedup: !isVolume
                 let isRomance = includes(genres, 'romance') and includes(genres, 'erotica')
                 hide: isRomance and status == 'ongoing' and type == 'Manhwa'
                 score: (year ?? 0) >= 2020 ? 10 : 0
@@ -228,7 +229,6 @@ class ChapterRulesTest {
 
         val result = selectChapters(
             uploads = listOf(upload),
-            deduplicate = true,
             rules = rules,
             title = browseManga.title,
             preferredScanlators = emptyList(),
@@ -259,6 +259,7 @@ class ChapterRulesTest {
         val second = upload(1f, "Second", "second")
         val rules = SelExpr.compile(
             """
+                dedup: !isVolume
                 let hit = includes(genres, 'romance') and includes(genres, 'erotica')
                 score: hit and type == 'Manhwa' and originalLanguage == 'ko' and year == 2024 and status == 'ongoing' and seriesSlug == '99' ? (scanlator == 'Second' ? 50 : 0) : 0
             """.trimIndent(),
@@ -267,7 +268,6 @@ class ChapterRulesTest {
 
         val result = selectChapters(
             uploads = listOf(first, second),
-            deduplicate = true,
             rules = rules,
             title = "Sample Series",
             preferredScanlators = listOf("First"),
@@ -292,7 +292,6 @@ class ChapterRulesTest {
 
         val result = selectChapters(
             uploads = listOf(fullVol1, partVol2),
-            deduplicate = false,
             rules = rules,
             title = "Series",
             preferredScanlators = emptyList(),
@@ -319,6 +318,7 @@ class ChapterRulesTest {
         ).toUpload()
         val rules = SelExpr.compile(
             """
+                dedup: !isVolume
                 score: hasGroup(group, 'Alpha') and groupRank == 0 ? 10 : 0
             """.trimIndent(),
             CHAPTER_RULE_VARIABLES,
@@ -326,7 +326,6 @@ class ChapterRulesTest {
 
         val result = selectChapters(
             uploads = listOf(falsePrefix, collab),
-            deduplicate = true,
             rules = rules,
             title = "Series",
             preferredScanlators = listOf("Alpha Scans"),
@@ -340,13 +339,15 @@ class ChapterRulesTest {
         val full = upload(10f, "Official", "full", volume = 1f)
         val part = upload(10.1f, "Official", "part", volume = 1f)
         val rules = SelExpr.compile(
-            "hide: isDecimal and fullSameGroup and fullExistsAnyVolume",
+            """
+                dedup: !isVolume
+                hide: isDecimal and fullSameGroup and fullExistsAnyVolume
+            """.trimIndent(),
             CHAPTER_RULE_VARIABLES,
         )
 
         val result = selectChapters(
             uploads = listOf(full, part),
-            deduplicate = true,
             rules = rules,
             title = "Series",
             preferredScanlators = listOf("Official"),
@@ -361,11 +362,11 @@ class ChapterRulesTest {
         val official = upload(1f, "Official", "official")
         val other = upload(1f, "Other", "other")
         val withoutScanlator = upload(2f, null, "without-scanlator")
+        val rules = SelExpr.compile("dedup: !isVolume", CHAPTER_RULE_VARIABLES)
 
         val result = selectChapters(
             uploads = listOf(official, other, withoutScanlator),
-            deduplicate = true,
-            rules = null,
+            rules = rules,
             title = "Series",
             preferredScanlators = listOf("Official"),
         )
@@ -379,11 +380,16 @@ class ChapterRulesTest {
         val now = Clock.System.now()
         val unvetted = upload(3f, "Speedscan", "speedscan", now.toEpochMilliseconds() - 21_600_000L)
         val vetted = upload(3f, "Vetted", "vetted", now.toEpochMilliseconds() - 129_600_000L)
-        val rules = SelExpr.compile("score: ageDays < 1 ? -10 : 10", CHAPTER_RULE_VARIABLES)
+        val rules = SelExpr.compile(
+            """
+                dedup: !isVolume
+                score: ageDays < 1 ? -10 : 10
+            """.trimIndent(),
+            CHAPTER_RULE_VARIABLES,
+        )
 
         val result = selectChapters(
             uploads = listOf(unvetted, vetted),
-            deduplicate = true,
             rules = rules,
             title = "Series",
             preferredScanlators = emptyList(),
@@ -422,12 +428,12 @@ class ChapterRulesTest {
     @Test
     fun `volumes stay unmerged when deduplicating chapters`() {
         val vol1 = Volume(id = 10, volume = 1f, scanlator = "Official").toUpload()
-        val vol2 = Volume(id = 11, volume = 2f, scanlator = "Official").toUpload()
+        val vol2 = Volume(id = 11, volume = 1f, scanlator = "Official").toUpload()
+        val rules = SelExpr.compile("dedup: true", CHAPTER_RULE_VARIABLES)
 
         val result = selectChapters(
             uploads = listOf(vol1, vol2),
-            deduplicate = true,
-            rules = null,
+            rules = rules,
             title = "Series",
             preferredScanlators = emptyList(),
         )
@@ -435,13 +441,30 @@ class ChapterRulesTest {
         assertEquals(2, result.size)
         assertFalse(result[0].url == result[1].url)
         assertTrue(result[0].name == "Volume 1")
-        assertTrue(result[1].name == "Volume 2")
+        assertTrue(result[1].name == "Volume 1")
+
+        // Explicit dedupKey merges volumes when requested by the policy.
+        val mergeVolRules = SelExpr.compile(
+            """
+            dedup: isVolume
+            dedupKey: volume
+            """.trimIndent(),
+            CHAPTER_RULE_VARIABLES,
+        )
+        val mergedVols = selectChapters(
+            uploads = listOf(vol1, vol2),
+            rules = mergeVolRules,
+            title = "Series",
+            preferredScanlators = emptyList(),
+        )
+        assertEquals(1, mergedVols.size)
     }
 
     @Test
     fun `series baselines and fractional helpers work on mangadot uploads`() {
         val rules = SelExpr.compile(
             """
+            dedup: !isVolume
             let isBareDec = isDecimal and frac(number) >= 0.1 and not hasWord(chapter, 'extra', 'omake') and not hasPrevChapter and not hasNextChapter
             hide 'bare-orphan-decimal': isBareDec
             score: (seriesChapterCount * 10) + (seriesMedianPages ?? 0) + (hasCompact(scanlator, 'yenpress') ? 500 : 0) + (hasWord(genres, 'action') ? 50 : 0)
@@ -454,7 +477,6 @@ class ChapterRulesTest {
 
         val result = selectChapters(
             uploads = listOf(full1, orphanDec, full1Alt),
-            deduplicate = true,
             rules = rules,
             title = "Series",
             preferredScanlators = emptyList(),
@@ -491,9 +513,8 @@ class ChapterRulesTest {
     }
 
     @Test
-    fun `portable toonkotsu-style multi-stage policy evaluates in both all and deduplicate modes`() {
-        val portablePolicy = SelExpr.compile(
-            """
+    fun `portable toonkotsu-style multi-stage policy evaluates with and without dedup`() {
+        val basePolicy = """
             candidate: pages == null or pages > 0
             let hasGenres = not empty(genres)
             let isSplit = isDecimal and frac(number) > 0 and fullExists and between(parts, 2, 6)
@@ -502,20 +523,20 @@ class ChapterRulesTest {
             veto('tiny-anon', 500): (group == '' or group == 'Unknown') and pages != null and pages < 5
             score('meta'): (hasGenres and hasWord(genres, 'long strip') ? 20 : 0) + len(genres) + (seriesMedianPages ?? 0)
             label 'Official': hasCompact(group, 'vizmedia') or hasWord(scanlator, 'manga plus')
-            """.trimIndent(),
-            CHAPTER_RULE_VARIABLES,
-        )
+        """.trimIndent()
+        val allUploadsPolicy = SelExpr.compile(basePolicy, CHAPTER_RULE_VARIABLES)
+        val dedupPolicy = SelExpr.compile("$basePolicy\ndedup: !isVolume", CHAPTER_RULE_VARIABLES)
+
         val vizFull = Chapter(id = 1, number = 10f, scanlator = "VIZ Media", pageCount = 20).toUpload()
         val split1 = Chapter(id = 2, number = 10.1f, scanlator = "Anon", pageCount = 10).toUpload()
         val split2 = Chapter(id = 3, number = 10.2f, scanlator = "Anon", pageCount = 10).toUpload()
         val anonFull = Chapter(id = 4, number = 10f, scanlator = "Unknown", pageCount = 4).toUpload()
         val context = mapOf("genres" to listOf("Action", "Long Strip"))
 
-        // All-uploads mode still enforces hide/candidate/labels and preserves non-hidden uploads.
+        // Without dedup:, hide/candidate/labels still apply while preserving non-hidden uploads.
         val allMode = selectChapters(
             uploads = listOf(vizFull, split1, split2, anonFull),
-            deduplicate = false,
-            rules = portablePolicy,
+            rules = allUploadsPolicy,
             title = "Series",
             preferredScanlators = emptyList(),
             seriesConstants = context,
@@ -525,11 +546,10 @@ class ChapterRulesTest {
         assertTrue(allMode.any { it.scanlator == "VIZ Media" && it.name.endsWith("[Official]") })
         assertTrue(allMode.any { it.scanlator == "Unknown" })
 
-        // Deduplicate mode picks VIZ Media over Unknown for chapter 10.
+        // With dedup: !isVolume, VIZ Media wins over Unknown for chapter 10.
         val dedupMode = selectChapters(
             uploads = listOf(vizFull, split1, split2, anonFull),
-            deduplicate = true,
-            rules = portablePolicy,
+            rules = dedupPolicy,
             title = "Series",
             preferredScanlators = emptyList(),
             seriesConstants = context,
@@ -538,5 +558,51 @@ class ChapterRulesTest {
         assertEquals(1, dedupMode.size)
         assertEquals("VIZ Media", dedupMode.single().scanlator)
         assertTrue(dedupMode.single().name.endsWith("[Official]"))
+    }
+
+    @Test
+    fun `chapter zero and zero-point-five deduplicate properly and support keep groupChapters and async evaluation`() = runTest {
+        val rules = SelExpr.compile(
+            """
+            hide 'one-shot-sniper': groupChapters == 1
+            keep: scanlator == 'Official'
+            dedup: !isVolume
+            dedupKey: volume != null ? volume + ':' + number : number
+            score: (scanlator == 'Official' ? 50 : 10) + (groupChapters ?? 0)
+            """.trimIndent(),
+            CHAPTER_RULE_VARIABLES,
+        )
+
+        val ch0Official = upload(0f, "Official", "off-0", pageCount = 15) // groupChapters=1 -> keep overrides hide
+        val ch0Other = upload(0f, "Bulk", "bulk-0a", pageCount = 15)
+        val ch0Bulk2 = upload(0f, "Bulk", "bulk-0b", volume = 1f, pageCount = 15)
+        val ch0p5Sniper = upload(0.5f, "Sniper", "snp-05", pageCount = 8) // groupChapters=1 -> hidden!
+        val ch0p5Bulk = upload(0.5f, "Bulk", "bulk-05", pageCount = 8) // groupChapters=3 -> visible
+
+        val input = listOf(ch0Official, ch0Other, ch0Bulk2, ch0p5Sniper, ch0p5Bulk)
+        val syncResult = selectChapters(
+            uploads = input,
+            rules = rules,
+            title = "Series",
+            preferredScanlators = emptyList(),
+        )
+        val asyncResult = selectFinalChaptersAsync(
+            uploads = input,
+            rules = rules,
+            title = "Series",
+            preferredScanlators = emptyList(),
+            chapterFactory = ::TestChapter,
+        )
+
+        assertEquals(syncResult.map { it.url }, asyncResult.map { it.url })
+        // ch0Official and ch0Other have volume=null (key=0.0) -> ch0Official wins.
+        // ch0Bulk2 has volume=1 -> key="1.0:0.0" -> stays separate!
+        // ch0p5Sniper is hidden; ch0p5Bulk survives.
+        assertEquals(3, asyncResult.size)
+        assertEquals("Official", asyncResult[0].scanlator)
+        assertEquals(0f, asyncResult[0].chapter_number, 0f)
+        assertEquals("Bulk", asyncResult[1].scanlator)
+        assertEquals("Bulk", asyncResult[2].scanlator)
+        assertEquals(0.5f, asyncResult[2].chapter_number, 0f)
     }
 }

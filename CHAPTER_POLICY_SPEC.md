@@ -61,14 +61,20 @@ object SelExpr {
 }
 
 class Rules {
-    val variables: Set<String>            // host vars referenced by score/hide/candidate/label lines
+    val variables: Set<String>            // host vars referenced by score/hide/keep/dedup/dedupKey/candidate/label lines
     val candidateVariables: Set<String>   // subset referenced by candidate lines
     val labels: List<String>              // declared label texts, in order
+    val hasDedupRules: Boolean
+    val hasDedupKeyRules: Boolean
+    val hasDedupPolicy: Boolean
     fun newFrame(): EvaluationFrame
     fun score(bindings: Map<String, Any?>): Double     // convenience: frame + partial bind + score
     fun score(frame: EvaluationFrame): Double
     fun hides(bindings: Map<String, Any?>): Boolean
-    fun hides(frame: EvaluationFrame): Boolean          // ANY hide rule true
+    fun hides(frame: EvaluationFrame): Boolean          // ANY hide rule true and NO keep rule true
+    fun keeps(frame: EvaluationFrame): Boolean          // ANY keep rule true (also extension fun for Map)
+    fun dedups(frame: EvaluationFrame): Boolean         // dedup rules (or non-null dedupKey) hold
+    fun dedupKey(frame: EvaluationFrame): Any?          // last active dedupKey rule (normalized)
     fun candidates(bindings: Map<String, Any?>): Boolean
     fun candidates(frame: EvaluationFrame): Boolean     // ALL candidate rules true
     fun matchedLabels(bindings: Map<String, Any?>): List<String>
@@ -76,6 +82,7 @@ class Rules {
     fun scoreDependsOn(variable: String): Boolean
     fun hideDependsOn(variable: String): Boolean
     fun labelDependsOn(variable: String): Boolean
+    fun policyDependsOn(variable: String): Boolean
     fun explain(bindings: Map<String, Any?>): Explanation  // debugging breakdown
     fun explain(frame: EvaluationFrame): Explanation
     fun specialize(constants: Map<String, Any?>): Rules // fold known constant values into the program
@@ -210,8 +217,8 @@ public fun chapterAgeDays(nowMillis: Long, uploadedAtMillis: Long?): Double?
 // = uploadedAtMillis?.let { ((nowMillis - it).coerceAtLeast(0L) / 86_400_000.0) }
 
 public val BUCKET_FACT_VARIABLES: Set<String>          // the 14 bucket fact names in §4
-public val SERIES_BASELINE_VARIABLES: Set<String>      // seriesChapterCount, seriesMedianPages, seriesMedianWidth, seriesMedianMbPerPage
-public val STANDARD_CHAPTER_RULE_VARIABLES: Map<String, VariableType> // shared 44-variable schema
+public val SERIES_BASELINE_VARIABLES: Set<String>      // seriesChapterCount, seriesMedianPages, seriesMedianWidth, seriesMedianMbPerPage, groupChapters
+public val STANDARD_CHAPTER_RULE_VARIABLES: Map<String, VariableType> // shared 46-variable schema (includes isVolume & groupChapters)
 
 public class ChapterAdapter<T>(
     public val id: (T) -> String,
@@ -232,15 +239,14 @@ public class PolicyResult<T>(
     public val scores: Map<T, Double>,  // only for non-hidden items
     public val labels: Map<T, List<String>>,
     public val likes: Map<String, Int>?,
+    public val dedupKeys: Map<T, Any?>? = null, // non-null when dedup:/dedupKey: is present
 ) { public val visible: List<T> get() = items.filterNot { it in hidden } }
 
 public class ChapterPolicy<T>(
     public val variables: Map<String, VariableType> = emptyMap(),
     private val adapter: ChapterAdapter<T>,
 ) {
-    public fun usesLikes(rules: Rules?): Boolean =
-        rules != null && (rules.scoreDependsOn("likes") ||
-            rules.hideDependsOn("likes") || rules.labelDependsOn("likes"))
+    public fun usesLikes(rules: Rules?): Boolean = rules != null && rules.policyDependsOn("likes")
 
     public fun evaluate(
         items: List<T>,
@@ -248,6 +254,15 @@ public class ChapterPolicy<T>(
         nowMillis: Long,
         fetchLikes: (() -> Map<String, Int>?)? = null,
         forceLikes: Boolean = false,
+    ): PolicyResult<T>
+
+    public suspend fun evaluateAsync(
+        items: List<T>,
+        rules: Rules?,
+        nowMillis: Long,
+        fetchLikes: (suspend () -> Map<String, Int>?)? = null,
+        forceLikes: Boolean = false,
+        dispatcher: CoroutineDispatcher = Dispatchers.Default,
     ): PolicyResult<T>
 }
 ```
@@ -406,22 +421,21 @@ from `Chapter.toUpload()` and `Volume.toUpload()` before constructing
   typed series constants (`title`, `seriesSlug`, `genres` as `List<String>`,
   `type`, `year`, `originalLanguage`, `status`), falling back to
   `seriesScoringContext(manga)` on chapters-only refreshes.
-- `selectFinalChapters(uploads, deduplicate, rules, title, preferredScanlators, labelTemplate, now, seriesConstants)`:
+- `selectFinalChapters` / `selectFinalChaptersAsync(uploads, rules, title, preferredScanlators, labelTemplate, now, seriesConstants)`:
   - Specializes `rules` with `DEFAULT_SERIES_CONSTANTS + seriesConstants + {title, preferredScanlators, preferredGroups: preferredScanlators, preferredSources: emptyList()}` (guaranteeing every series variable is bound so browse-derived `SManga` objects never fail evaluation).
-  - Evaluates `ChapterPolicy(CHAPTER_RULE_VARIABLES, chapterAdapter(groupRank)).evaluate(uploads, specializedRules, nowMillis)` in **all** modes (whether `deduplicate` is true or false), so `candidate:`, `hide:`, and `label` rules always apply.
-  - When `deduplicate` is true, groups `report.visible` by positive chapter number (keeping volumes and non-positive chapters unmerged) and picks the winner via `ChapterSelection.compareScoresDescending` followed by `ChapterSelection.compareNullableRanks(groupRank(l), groupRank(r))`, breaking ties only among top-scoring uploads using exact case-insensitive `preferredRank` matching (`MangaDotUpload.matchesGroup`).
+  - Evaluates `ChapterPolicy(CHAPTER_RULE_VARIABLES, chapterAdapter(groupRank))` (using `evaluateAsync` in `MangaDot.kt`), so `candidate:`, `hide:`, `keep:`, `dedup:`, `dedupKey:`, and `label` rules always apply.
+  - When `report.dedupKeys != null` (policy declares `dedup:` or `dedupKey:`), deduplicates participating visible uploads via `deduplicateByKey`, defaulting to non-volume `number >= 0f` (including Chapter `0` / `0.x`) when no `dedupKey:` is set, and picking the winner via `ChapterSelection.compareScoresDescending` followed by `ChapterSelection.compareNullableRanks(groupRank(l), groupRank(r))`, breaking ties only among top-scoring uploads using exact case-insensitive `preferredRank` matching (`MangaDotUpload.matchesGroup`).
   - Renders `SChapter` via `upload.toSChapter(labelSuffix)` using `formatChapterLabels(labelTemplate, labels)` and `groupNames.joinToString(" • ")`.
   - Always pads `null` scanlators with `'\u200B'` when any kept chapter has a non-null scanlator (app treats `null` scanlator as "unknown" otherwise).
-- Adapter & variables (`CHAPTER_RULE_VARIABLES = STANDARD_CHAPTER_RULE_VARIABLES`, 44 typed entries):
+- Adapter & variables (`CHAPTER_RULE_VARIABLES = STANDARD_CHAPTER_RULE_VARIABLES`, 46 typed entries):
   - `group` and `scanlator` both bind `groupExpressionValue` (`" & "`-joined group names so `hasGroup()` splits co-uploaders cleanly).
-  - `chapter` (`displayName`), `source` (API `source` string), `number` (`Double?` via exact decimal string conversion, `null` on volumes), `volume` (`Double?`, also drives `volumeKey` per-volume bucketing), `pages` (API `pageCount`, `null` on volumes), `partial` (`false`), `groupRank` (0-based `preferredRank`), `ageDays`, the 14 bucket facts, and the 4 series baselines (`seriesChapterCount`, `seriesMedianPages`, `seriesMedianWidth`, `seriesMedianMbPerPage`).
+  - `chapter` (`displayName`), `source` (API `source` string), `number` (`Double?` via exact decimal string conversion, `null` on volumes), `volume` (`Double?`, also drives `volumeKey` per-volume bucketing), `isVolume` (`Boolean`), `pages` (API `pageCount`, `null` on volumes), `partial` (`false`), `groupRank` (0-based `preferredRank`), `ageDays`, the 14 bucket facts, and the 5 series baselines (`seriesChapterCount`, `seriesMedianPages`, `seriesMedianWidth`, `seriesMedianMbPerPage`, `groupChapters`).
   - Toonkotsu compatibility stubs (`slug`, `size`, `width`, `likes`, `sourceRank`, `isAlt`) bind typed `null` or `false` (`preferredSources` binds `emptyList()`) so ported rules with null guards work unchanged.
 - Prefs: `pref_chapter_mode` (chapters/volumes/both),
-  `pref_deduplicate_chapters` (switch; controls deduplication only, without disabling policy prefs),
   `pref_preferred_scanlators` (defaults to `DEFAULT_PREFERRED_SCANLATORS` official publishers),
-  `pref_chapter_rules` (validated on change, clears and recompiles `CompiledRulesCache(CHAPTER_RULE_VARIABLES)`),
+  `pref_chapter_rules` (validated on change, clears and recompiles `CompiledRulesCache(CHAPTER_RULE_VARIABLES)`; `dedup:`/`dedupKey:` replaces the old deduplicate switch),
   `pref_chapter_title_labels` (default `[{labels}]`). Rules have **no default**
-  here (empty → engine short-circuits; `groupRank` tie-breaking still applies when deduplicating).
+  here (empty → engine short-circuits).
 
 ---
 

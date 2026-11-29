@@ -20,6 +20,7 @@ import keiyoushi.annotation.Source
 import keiyoushi.lib.chapterpolicy.ChapterAdapter
 import keiyoushi.lib.chapterpolicy.ChapterPolicy
 import keiyoushi.lib.chapterpolicy.ChapterSelection
+import keiyoushi.lib.chapterpolicy.deduplicateByKey
 import keiyoushi.lib.chapterpolicy.filterCopies
 import keiyoushi.lib.chapterpolicy.filterOnePerChapter
 import keiyoushi.lib.chapterpolicy.filterOnePerGroup
@@ -200,7 +201,7 @@ abstract class Toonkotsu :
             ruleConstants(data.series, preferredSources, preferredGroups),
         )
         // One per chapter ranks by likes, and so may scoring rules; either may need the extra request
-        val mayNeedLikes = mode == ONE_PER_CHAPTER || rules?.variables?.contains("likes") == true
+        val mayNeedLikes = mode == ONE_PER_CHAPTER || rules?.policyDependsOn("likes") == true
         val updatedChapters = if (fetchChapters || !mayNeedLikes) {
             chapterList(data, manga.url, rules, preferredSources, preferredGroups)
         } else {
@@ -239,12 +240,11 @@ abstract class Toonkotsu :
         // Rules reading likes always need the extra request; exact results beat interval approximations
         val policy = chapterPolicy(sourceRank, groupRank)
         val forceLikes = rules == null && mode == ONE_PER_CHAPTER
-        val likes = if (policy.usesLikes(rules) || forceLikes) fetchLikes(data.series.id) else null
-        val report = policy.evaluate(
+        val report = policy.evaluateAsync(
             items = eligibleUploads,
             rules = rules,
             nowMillis = nowMs,
-            fetchLikes = likes?.let { { it } },
+            fetchLikes = { fetchLikes(data.series.id) },
             forceLikes = forceLikes,
         )
         val visibleUploads = report.visible
@@ -257,25 +257,42 @@ abstract class Toonkotsu :
             rowKey = { it.row(byVolume) },
             sourceRank = sourceRank,
         )
-        val chapterList = when (mode) {
-            ONE_PER_GROUP -> {
-                // The site hides a partial-only row when another group has the full chapter
-                filterOnePerGroup(visibleUploads, picks, { it.row(byVolume, byGroup = false) }, { it.partial })
-            }
-            ONE_PER_CHAPTER -> {
-                val winnerComparator = chapterRuleWinnerComparator(
-                    score = if (rules == null) {
-                        { 0.0 }
+        val policyDedupKeys = report.dedupKeys
+        val winnerComparator by lazy(LazyThreadSafetyMode.NONE) {
+            chapterRuleWinnerComparator(
+                score = if (rules == null) {
+                    { 0.0 }
+                } else {
+                    { upload -> report.scores.getValue(upload) }
+                },
+                preferredGroups = preferredGroups,
+                likes = report.likes.orEmpty(),
+            )
+        }
+        val chapterList = if (policyDedupKeys != null) {
+            deduplicateByKey(
+                items = visibleUploads,
+                keyOf = { upload ->
+                    if (upload in policyDedupKeys) {
+                        policyDedupKeys[upload] ?: upload.row(byVolume, byGroup = false)
                     } else {
-                        { upload -> report.scores.getValue(upload) }
-                    },
-                    preferredGroups = preferredGroups,
-                    likes = report.likes.orEmpty(),
-                )
-                filterOnePerChapter(visibleUploads, picks, { it.row(byVolume, byGroup = false) }, winnerComparator)
-            }
-            else -> {
-                filterCopies(visibleUploads, picks, { it.row(byVolume, byGroup = false) }, { it.mb }, { upload, kept -> upload.isCopyOf(kept) })
+                        null
+                    }
+                },
+                winnerComparator = winnerComparator,
+            )
+        } else {
+            when (mode) {
+                ONE_PER_GROUP -> {
+                    // The site hides a partial-only row when another group has the full chapter
+                    filterOnePerGroup(visibleUploads, picks, { it.row(byVolume, byGroup = false) }, { it.partial })
+                }
+                ONE_PER_CHAPTER -> {
+                    filterOnePerChapter(visibleUploads, picks, { it.row(byVolume, byGroup = false) }, winnerComparator)
+                }
+                else -> {
+                    filterCopies(visibleUploads, picks, { it.row(byVolume, byGroup = false) }, { it.mb }, { upload, kept -> upload.isCopyOf(kept) })
+                }
             }
         }
         val nameFormat = preferences.getString(PREF_CHAPTER_NAMES, NAME_LABEL)!!
@@ -311,6 +328,7 @@ abstract class Toonkotsu :
             bind("source", upload.sourceCode)
             bind("partial", upload.partial)
             bind("isAlt", upload.parentId != null)
+            bind("isVolume", false)
             bind("size", upload.mb)
             bind("pages", upload.pageCount)
             bind("width", upload.pixelWidth)
@@ -452,15 +470,15 @@ abstract class Toonkotsu :
         EditTextPreference(screen.context).apply {
             key = PREF_CHAPTER_RULES
             title = "Chapter scoring rules"
-            summary = "The whole chapter policy, one rule per line: `score:`, `hide:`, `candidate:`, `label '<Text>':`, " +
-                "`tier(<points>):`, `veto(<points>):`, `<points>:` or `let <name> =` followed by an expression. " +
-                "Uploads of a chapter are ranked by the summed scores; `hide:` rules remove uploads in every mode"
+            summary = "The whole chapter policy, one rule per line: `score:`, `hide:`, `keep:`, `dedup:`, `dedupKey:`, " +
+                "`candidate:`, `label '<Text>':`, `tier(<points>):`, `veto(<points>):`, `<points>:` or `let <name> =` followed by an expression. " +
+                "Uploads of a chapter are ranked by the summed scores; `hide:` rules remove uploads in every mode unless overridden by `keep:`"
             dialogTitle = "Chapter scoring rules"
             dialogMessage = """
                 Available values:
-                Uploads: group, scanlator, slug, source, partial, isAlt, size, pages, width, number, volume, ageDays, likes, chapter
+                Uploads: group, scanlator, slug, source, partial, isAlt, isVolume, size, pages, width, number, volume, ageDays, likes, chapter
                 Series: title, seriesSlug, genres, year, type, originalLanguage, status
-                Series baselines: seriesChapterCount, seriesMedianPages, seriesMedianWidth, seriesMedianMbPerPage
+                Series baselines: seriesChapterCount, seriesMedianPages, seriesMedianWidth, seriesMedianMbPerPage, groupChapters
                 Preferences: preferredSources, preferredGroups, preferredScanlators
                 Ranks: sourceRank, groupRank (0-based when matched, null otherwise)
                 Bucket facts: isDecimal, parts, bucketParts, fullExists, fullSameGroup, fullExistsAnyVolume, fullPages, fullSameGroupPages, decimalPagesSum, isCleanBody, sameNumberCount, sameNumberGroups, hasPrevChapter, hasNextChapter

@@ -96,6 +96,7 @@ dependencies {
     implementation(project(":lib:selexpr"))
     testImplementation(libs.bundles.common)
     testImplementation(libs.junit)
+    testImplementation(libs.coroutines.test)
     testImplementation(libs.tachiyomi.lib.v16)
 }
 

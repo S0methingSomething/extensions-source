@@ -26,7 +26,10 @@ correct (errors point at the **statement's first line**).
 ```
 let <name> = <expr>                 bind a value for later lines (lazy, memoized)
 candidate: <boolean expr>           ALL candidate lines must pass for an item to be evaluated at all
-hide: <boolean expr>                ANY true hide line hides the item
+hide: <boolean expr>                ANY true hide line hides the item (unless a keep line matches)
+keep: <boolean expr>                ANY true keep line overrides every hide line for the item
+dedup: <boolean expr>               enables policy deduplication; items where true participate
+dedupKey: <expr>                    grouping key for deduplication (null/NaN leaves item unmerged)
 score: <numeric expr>               contributes to the item's score (multiple score lines add up)
 tier(<points>): <boolean expr>      tier system: if true, item's tier score is <points>
 veto(<points>): <boolean expr>      if true, subtracts <points> from the item's score
@@ -115,9 +118,21 @@ Semantics of the numeric kinds:
 - **candidate** lines gate evaluation: an item failing any candidate line is
   never scored/hidden/labeled (it is still returned in results, just outside
   the hidden/scored/labels maps).
+- **keep** lines override `hide:`: when any `keep:` line evaluates to true, the
+  item is never hidden (supports `when` gates, rule ids, and `allow`).
+- **dedup** / **dedupKey** lines control policy-driven deduplication:
+  - Any `dedup:` or `dedupKey:` line turns on policy deduplication.
+  - Items where `dedup:` is true (or where `dedupKey:` is non-null when no
+    `dedup:` rule exists) are grouped by `dedupKey:` (falling back to the
+    extension's default chapter key when no `dedupKey:` rule is declared),
+    picking the highest-scoring upload and breaking ties via extension priority.
+  - Multiple `dedupKey:` rules evaluate in declaration order: the **last**
+    active rule (whose `when` gates hold and no `allow` suppresses it) sets the
+    key, so `when` blocks can override a default key or return `null` to keep
+    specific items unmerged.
 - **label** lines: all matching labels are collected **in declaration order**.
 
-A program with no `score`/`hide`/`candidate`/`let` lines throws
+A program with no `score`/`hide`/`keep`/`dedup`/`dedupKey`/`candidate`/`let` lines throws
 `"No rules found"`. There is no "else"; absence of rules means default behavior.
 
 ### 2. Lexical rules
@@ -265,6 +280,7 @@ declared below — otherwise compile fails with
 | `pages` | upload page count | API `pageCount` on chapters (`null` on volumes) |
 | `partial` | real flag | **always false** |
 | `isAlt` | alt-upload flag | **always false** (no alt system) |
+| `isVolume` | **always false** | `true` for API volume entries, `false` for chapters |
 | `size`, `width` | upload size (MB) / width (px) | **always null** (API does not provide them) |
 | `likes` | like count (fetched when referenced) | **always null** (no likes API) |
 | `groupRank` | rank of the group in *Preferred groups* | 0-based rank in *Preferred scanlators* (exact case-insensitive match against each group or full display string) |
@@ -274,7 +290,7 @@ declared below — otherwise compile fails with
 | `genres`, `status` | series scoring constants | typed `List<String>` (`genres` + sorted tags) and `"ongoing"`/`"completed"`/`"hiatus"`/`"cancelled"` (or `null`) |
 | `type`, `year`, `originalLanguage`, `seriesSlug` | series scoring constants | from series metadata (`"Manga"`/`"Manhwa"`/`"Manhua"`/`"OEL"`/`"One Shot"`, `year`, `"ja"`/`"ko"`/`"zh"`/`"en"`, slug; `null` when absent) |
 | Bucket facts (`isDecimal`, `parts`, `bucketParts`, `fullExists`, `fullSameGroup`, `fullExistsAnyVolume`, `fullPages`, `fullSameGroupPages`, `decimalPagesSum`, `isCleanBody`, `sameNumberCount`, `sameNumberGroups`, `hasPrevChapter`, `hasNextChapter`) | yes | yes (per-volume and per-group bucketed via `volume` and `group`) |
-| Series baselines (`seriesChapterCount`, `seriesMedianPages`, `seriesMedianWidth`, `seriesMedianMbPerPage`) | yes (`seriesMedianWidth`/`seriesMedianMbPerPage` populated when `width`/`size` exist) | `seriesChapterCount`, `seriesMedianPages` populated (`seriesMedianWidth`, `seriesMedianMbPerPage` `null`) |
+| Series baselines (`seriesChapterCount`, `seriesMedianPages`, `seriesMedianWidth`, `seriesMedianMbPerPage`, `groupChapters`) | yes (`seriesMedianWidth`/`seriesMedianMbPerPage` populated when `width`/`size` exist) | `seriesChapterCount`, `seriesMedianPages`, `groupChapters` populated (`seriesMedianWidth`, `seriesMedianMbPerPage` `null`) |
 
 **Porting notes:**
 
@@ -291,10 +307,13 @@ declared below — otherwise compile fails with
   `type`-, `year`-, `originalLanguage`-, `status`-, and `seriesSlug`-driven
   rules port unchanged; `preferredSources` is `emptyList()` and `sourceRank` is
   `null`.
-- MangaDot evaluates `ChapterPolicy` (`hide:`, `candidate:`, `label`) in
-  **all** modes (whether *Deduplicate chapters* is on or off). When
-  *Deduplicate chapters* is enabled, duplicate positive chapter numbers pick a
-  winner by rule score descending then `groupRank` ascending (breaking ties
-  only among top-scoring uploads); volumes and non-positive chapters stay
-  unmerged (toonkotsu has three chapter-list modes instead).
+- MangaDot evaluates `ChapterPolicy` (`hide:`, `keep:`, `dedup:`, `dedupKey:`,
+  `candidate:`, `label`) directly from the rule box — there is no separate
+  deduplication toggle. When `dedup:` / `dedupKey:` is present, matching
+  chapters (including Chapter `0` / `0.x`) pick a winner by rule score
+  descending then `groupRank` ascending (breaking ties only among top-scoring
+  uploads); volumes stay unmerged unless assigned an explicit `dedupKey:`.
+  Toonkotsu keeps its three chapter-list modes when neither `dedup:` nor
+  `dedupKey:` is declared, and hands deduplication to the policy when either is
+  present.
 

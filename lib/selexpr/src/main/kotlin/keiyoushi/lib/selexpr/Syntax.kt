@@ -26,6 +26,9 @@ internal object Syntax {
         private val bindingTypes = mutableMapOf<String, ValueType>()
         private val pendingScores = mutableListOf<PendingScore>()
         private val pendingHides = mutableListOf<PendingHide>()
+        private val pendingKeeps = mutableListOf<PendingHide>()
+        private val pendingDedups = mutableListOf<PendingHide>()
+        private val pendingDedupKeys = mutableListOf<PendingHide>()
         private val pendingCandidates = mutableListOf<PendingCandidate>()
         private val pendingLabels = mutableListOf<PendingLabel>()
         private val allowEntries = mutableListOf<PendingAllow>()
@@ -38,6 +41,9 @@ internal object Syntax {
                 val knownNames = buildSet {
                     pendingScores.forEach { it.name?.let(::add) }
                     pendingHides.forEach { it.name?.let(::add) }
+                    pendingKeeps.forEach { it.name?.let(::add) }
+                    pendingDedups.forEach { it.name?.let(::add) }
+                    pendingDedupKeys.forEach { it.name?.let(::add) }
                     pendingCandidates.forEach { it.name?.let(::add) }
                     pendingLabels.forEach { add(it.label) }
                 }
@@ -56,24 +62,59 @@ internal object Syntax {
             val hideRules = pendingHides.map {
                 HideRule(gatedBoolean(it.name, it.gates, it.expression), it.name, it.description, it.expression)
             }
+            val keepRules = pendingKeeps.map {
+                KeepRule(gatedBoolean(it.name, it.gates, it.expression), it.name, it.description, it.expression)
+            }
+            val dedupRules = pendingDedups.map {
+                DedupRule(gatedBoolean(it.name, it.gates, it.expression), it.name, it.description, it.expression)
+            }
+            val dedupKeyRules = pendingDedupKeys.map {
+                val allow = anyAllow(it.name)
+                val gateParts = if (allow == null) it.gates else it.gates + factory.unary("!", allow)
+                val gate = if (gateParts.isEmpty()) null else gateParts.reduce { l, r -> factory.binary("and", l, r) }
+                DedupKeyRule(gate, it.expression, it.name, it.description, it.expression)
+            }
             val candidateRules = pendingCandidates.map {
                 CandidateRule(gatedBoolean(it.name, it.gates, it.expression), it.name, it.description, it.expression)
             }
             val labelRules = pendingLabels.map {
                 LabelRule(it.label, gatedBoolean(it.label, it.gates, it.expression), it.expression)
             }
-            if (scoreRules.isEmpty() && hideRules.isEmpty() && candidateRules.isEmpty() && bindings.isEmpty()) {
+            val hasAnyRule = listOf(
+                scoreRules,
+                hideRules,
+                keepRules,
+                dedupRules,
+                dedupKeyRules,
+                candidateRules,
+                bindings,
+            ).any { it.isNotEmpty() }
+            if (!hasAnyRule) {
                 throw SelExprException("No rules found")
             }
             val variables = buildSet {
                 scoreRules.forEach { addAll(it.expression.hostVariables) }
                 hideRules.forEach { addAll(it.expression.hostVariables) }
+                keepRules.forEach { addAll(it.expression.hostVariables) }
+                dedupRules.forEach { addAll(it.expression.hostVariables) }
+                dedupKeyRules.forEach {
+                    it.gate?.let { gate -> addAll(gate.hostVariables) }
+                    addAll(it.expression.hostVariables)
+                }
                 candidateRules.forEach { addAll(it.expression.hostVariables) }
                 labelRules.forEach { addAll(it.expression.hostVariables) }
             }
-            val slots = variables.sorted().withIndex().associate { (index, name) -> name to index }
             factory.finishMatchers()
-            return Program(factory, bindings, scoreRules, hideRules, candidateRules, labelRules, variables, slots)
+            return Program(
+                factory = factory,
+                bindings = bindings,
+                scoreRules = scoreRules,
+                hideRules = hideRules,
+                candidateRules = candidateRules,
+                labelRules = labelRules,
+                variables = variables,
+                directives = PolicyDirectives(keepRules, dedupRules, dedupKeyRules),
+            )
         }
 
         /** allow '<id>' conditions that suppress a named rule, when-gated at registration. */
@@ -160,11 +201,26 @@ internal object Syntax {
             when (keyword) {
                 "let" -> parseLet(tokens, lineNumber)
                 "allow" -> parseAllow(tokens, lineNumber, whenGates)
-                "hide" -> {
+                "hide", "keep", "dedup" -> {
                     val rule = parseColonRule(tokens, lineNumber)
                     requireBoolean(rule.expression, lineNumber)
                     rejectUnavailableBucketVariables(rule.expression, lineNumber)
-                    pendingHides += PendingHide(rule.expression, rule.id, rule.description, whenGates)
+                    val target = when (keyword) {
+                        "hide" -> pendingHides
+                        "keep" -> pendingKeeps
+                        else -> pendingDedups
+                    }
+                    target += PendingHide(rule.expression, rule.id, rule.description, whenGates)
+                }
+                "dedupKey" -> {
+                    val rule = parseColonRule(tokens, lineNumber)
+                    if (rule.expression.type == ValueType.BOOLEAN) {
+                        throw SelExprException(
+                            at(lineNumber, "Expected a key expression, but found a Boolean expression; use 'dedup:' for Boolean selection"),
+                        )
+                    }
+                    rejectUnavailableBucketVariables(rule.expression, lineNumber)
+                    pendingDedupKeys += PendingHide(rule.expression, rule.id, rule.description, whenGates)
                 }
                 "candidate" -> {
                     val rule = parseColonRule(tokens, lineNumber)
@@ -1063,6 +1119,7 @@ internal object Syntax {
         "seriesMedianPages",
         "seriesMedianWidth",
         "seriesMedianMbPerPage",
+        "groupChapters",
     )
 
     // Parser validators throw one SelExprException per malformed construct;
@@ -1091,7 +1148,7 @@ internal object Syntax {
 
     private const val BLANK_NAME_MESSAGE = "Rule name must not be blank"
 
-    private val KEYWORD_RULES = setOf("let", "allow", "hide", "candidate", "score", "tier", "veto", "label")
+    private val KEYWORD_RULES = setOf("let", "allow", "hide", "keep", "dedup", "dedupKey", "candidate", "score", "tier", "veto", "label")
 
     private val BUILT_INS = setOf(
         "includes",
