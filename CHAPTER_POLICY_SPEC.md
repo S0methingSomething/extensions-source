@@ -194,10 +194,13 @@ group) and precomputes per-item facts:
 | `fullSameGroup` | Boolean | a full (non-decimal) upload of the same integer chapter exists in the same (volume, group) bucket |
 | `fullExistsAnyVolume` | Boolean | a full upload of the same integer chapter exists in any volume |
 | `fullPages` | Int? | max page count among full uploads in the same (volume, integer part) bucket (any group) |
-| `fullSameGroupPages` | Int? | max page count among full uploads in the same (volume, integer part, group) bucket |
+| `fullSameGroupPages` | Int? | max page count among non-partial full uploads in the same (volume, integer part, group) bucket |
+| `sameGroupIntegerPages` | Int? | max page count among ALL full uploads (including `partial`) in the same (volume, integer part, group) bucket |
 | `decimalPagesSum` | Int | sum of pages of distinct decimal uploads in the item's (volume, integer part, group) bucket |
 | `bucketDecimalPagesSum` | Int | sum of max pages per distinct decimal value across **all** groups in the local (volume, integer part) bucket |
 | `isCleanBody` | Boolean | `parts > 0 && fullPages != null && 0.75*fullPages <= decimalPagesSum <= 1.25*fullPages` |
+| `isBucketCleanBody` | Boolean | `bucketParts > 0 && fullPages != null && 0.75*fullPages <= bucketDecimalPagesSum <= 1.25*fullPages` |
+| `hasVolumeCollision` | Boolean | `true` when any integer chapter number appears in `>= 2` distinct non-null volumes |
 | `sameNumberCount` | Int | number of uploads sharing the item's exact chapter number |
 | `sameNumberGroups` | Int | number of distinct groups among uploads sharing the item's exact chapter number |
 | `hasPrevChapter` | Boolean | an upload with integer chapter `floor(number) - 1` exists in the series |
@@ -209,7 +212,7 @@ Volume scoping is **collision-based**: `volume` isolates local buckets only
 when the same integer chapter number appears in two or more distinct non-null
 volumes (continuous series with optional volume tags merge cleanly into one
 local bucket while `fullExistsAnyVolume` always checks across all volumes).
-The framework binds all 15 bucket facts automatically **only when the rules reference them**.
+The framework binds all 18 bucket facts automatically **only when the rules reference them**.
 
 ---
 
@@ -221,9 +224,9 @@ Package `keiyoushi.lib.chapterpolicy`. Pure Kotlin, `api(project(":lib:selexpr")
 public fun chapterAgeDays(nowMillis: Long, uploadedAtMillis: Long?): Double?
 // = uploadedAtMillis?.let { ((nowMillis - it).coerceAtLeast(0L) / 86_400_000.0) }
 
-public val BUCKET_FACT_VARIABLES: Set<String>          // the 15 bucket fact names in §4
+public val BUCKET_FACT_VARIABLES: Set<String>          // the 18 bucket fact names in §4
 public val SERIES_BASELINE_VARIABLES: Set<String>      // seriesChapterCount, seriesMedianPages, seriesMedianWidth, seriesMedianMbPerPage, groupChapters
-public val STANDARD_CHAPTER_RULE_VARIABLES: Map<String, VariableType> // shared 47-variable schema (includes isVolume & groupChapters)
+public val STANDARD_CHAPTER_RULE_VARIABLES: Map<String, VariableType> // shared 50-variable schema (includes isVolume & groupChapters)
 
 public class ChapterAdapter<T>(
     public val id: (T) -> String,
@@ -247,6 +250,9 @@ public class PolicyResult<T>(
     public val dedupKeys: Map<T, Any?>? = null, // non-null when dedup:/dedupKey: is present
     public val dedupUnits: Map<T, Any?>? = null, // non-null when dedupUnit: is present
     public val dedupStickyMargins: Map<T, Double>? = null, // non-null when dedupSticky: is present
+    public val dedupStickyDwell: Map<T, Int>? = null, // non-null when dedupSticky(dwell=N): specifies dwell
+    public val hasVolumeCollision: Boolean = false,
+    public val unitScoreEvaluator: ((List<T>, List<T>) -> Double)? = null,
 ) { public val visible: List<T> get() = items.filterNot { it in hidden } }
 
 public class ChapterPolicy<T>(
@@ -363,31 +369,35 @@ Site: `toonkotsu.com` (private JSON API `/cdn/v1/...`). Source extends
 5. Likes: `forceLikes = rules == null && mode == ONE_PER_CHAPTER`;
    if `policy.usesLikes(rules) || forceLikes` → `fetchLikes(seriesId)` =
    `GET $baseUrl/api/manga/chapter-likes?seriesId=` → `Map<chapterId, count>`;
-   pass as `fetchLikes = likes?.let { { it } }` (fetch is eager because the
-   framework lambda is non-suspend).
-6. `report = policy.evaluate(eligibleUploads, rules, nowMs, fetchLikes, forceLikes)`.
+   pass as `fetchLikes = likes?.let { { it } }`.
+6. `report = policy.evaluateAsync(eligibleUploads, rules, nowMs, fetchLikes, forceLikes)`.
 7. `picks = selectPicks(report.visible, scores, partial, isAlt, rowKey = row(byVolume), sourceRank)`.
-8. Mode (`PREF_CHAPTER_LIST`, default `ONE_PER_GROUP`):
+8. If `report.dedupKeys != null` (policy declares `dedup:` or `dedupKey:`):
+   deduplicate participating visible uploads via `deduplicateClusters` with
+   `unitOf`, `unitScoreOf = report.unitScoreEvaluator`, and
+   `ClusterStickyConfig` (sorting slots by `(volume, number)` when
+   `report.hasVolumeCollision`, filtering generic group names, and honoring
+   `dedupSticky(dwell = N):`, default `dwell = 2`).
+9. Otherwise, apply `PREF_CHAPTER_LIST` (`"group"` / `"chapter"` / `"all"`, default `"group"`):
    - `"group"` → `filterOnePerGroup(visible, picks, row(byVolume, byGroup=false), partial)`
    - `"chapter"` → `filterOnePerChapter(visible, picks, row, winnerComparator)`
      where winner = score desc → partial asc → preferred-group rank → likes desc
-   - `"all"` → `filterCopies(visible, picks, row, mb, isCopyOf)`
-9. Map kept+dropped chapters to `SChapter` via
-   `toSChapter(mangaUrl, withSourceCode = upload !in picks, nameFormat, labelSuffix)`:
-   ALL chapters are returned; non-picks get their source code appended to the
-   scanlator field (`"Group (src)"`) instead of being dropped, so the app's own
-   filters can still see them; `labelSuffix` from `formatChapterLabels`.
+   - `"all"` → `filterCopies(visible, picks, row, sizeMb, isCopyOf)`
+10. Map kept+dropped chapters to `SChapter` via
+    `toSChapter(mangaUrl, withSourceCode = upload !in picks, nameFormat, labelSuffix)`:
+    ALL chapters are returned; non-picks get their source code appended to the
+    scanlator field (`"Group (src)"`) instead of being dropped, so the app's own
+    filters can still see them; `labelSuffix` from `formatChapterLabels`.
 
 ### 6.3 Adapter binding (per item)
 
-`bindFields` binds (guarded by `rules.variables`): `group, slug, source,
-partial, isAlt, size, pages, width, number, volume, chapter, sourceRank,
-groupRank`. The engine adds `ageDays`, `likes`, and the 8 bucket facts.
-Full variable map `CHAPTER_RULE_VARIABLES` (31 entries, typed) includes:
-`group, slug, source, partial, isAlt, size, pages, width, number, volume,
-chapter, ageDays, likes, sourceRank, groupRank, preferredSources,
-preferredGroups, title, seriesSlug, genres, type, year, status,
-originalLanguage` + the 8 bucket facts.
+`bindFields` binds (guarded by `rules.variables`): `group, scanlator, slug,
+source, partial, isAlt, isVolume, size, pages, width, number, volume, chapter,
+sourceRank, groupRank`. The engine adds `ageDays`, `likes`, the 18 bucket
+facts, and the 5 series baselines (`seriesChapterCount`, `seriesMedianPages`,
+`seriesMedianWidth`, `seriesMedianMbPerPage`, `groupChapters`).
+Full variable map `CHAPTER_RULE_VARIABLES` (`STANDARD_CHAPTER_RULE_VARIABLES`,
+50 typed entries) is shared across Toonkotsu and MangaDot.
 
 ### 6.4 Default rules
 
@@ -430,13 +440,13 @@ from `Chapter.toUpload()` and `Volume.toUpload()` before constructing
   `seriesScoringContext(manga)` on chapters-only refreshes.
 - `selectFinalChapters` / `selectFinalChaptersAsync(uploads, rules, title, preferredScanlators, labelTemplate, now, seriesConstants)`:
   - Specializes `rules` with `DEFAULT_SERIES_CONSTANTS + seriesConstants + {title, preferredScanlators, preferredGroups: preferredScanlators, preferredSources: emptyList()}` (guaranteeing every series variable is bound so browse-derived `SManga` objects never fail evaluation).
-  - Evaluates `ChapterPolicy(CHAPTER_RULE_VARIABLES, chapterAdapter(groupRank))` (using `evaluateAsync` in `MangaDot.kt`), so `candidate:`, `hide:`, `keep:`, `dedup:`, `dedupKey:`, `dedupUnit:`, `dedupSticky:`, and `label` rules always apply.
-  - When `report.dedupKeys != null` (policy declares `dedup:` or `dedupKey:`), deduplicates participating visible uploads via `deduplicateClusters`, defaulting to non-volume `number >= 0f` (including Chapter `0` / `0.x`) when no `dedupKey:` is set, optionally keeping atomic split units via `dedupUnit:` and applying ascending-slot sticky-group hysteresis via `dedupSticky:`, and picking the winner via `ChapterSelection.compareScoresDescending` followed by `ChapterSelection.compareNullableRanks(groupRank(l), groupRank(r))`, breaking ties only among top-scoring uploads using exact case-insensitive `preferredRank` matching (`MangaDotUpload.matchesGroup`).
+  - Evaluates `ChapterPolicy(CHAPTER_RULE_VARIABLES, chapterAdapter(groupRank))` (using `evaluateAsync` in `MangaDot.kt`), so `candidate:`, `hide:`, `keep:`, `dedup:`, `dedupKey:`, `dedupUnit:`, `dedupSticky:`, `unitScore:`, views/aggregates, and `label` rules always apply.
+  - When `report.dedupKeys != null` (policy declares `dedup:` or `dedupKey:`), deduplicates participating visible uploads via `deduplicateClusters`, defaulting to non-volume `number >= 0f` (including Chapter `0` / `0.x`) when no `dedupKey:` is set, optionally keeping atomic split units via `dedupUnit:`, scoring clusters with `unitScore:` (default `min(score)`), and applying ascending `(volume, number)` slot sticky-group hysteresis via `dedupSticky(dwell = N):` (default `dwell = 2`), picking the winner via `ChapterSelection.compareScoresDescending` followed by `ChapterSelection.compareNullableRanks(groupRank(l), groupRank(r))`, breaking ties only among top-scoring uploads using exact case-insensitive `preferredRank` matching (`MangaDotUpload.matchesGroup`).
   - Renders `SChapter` via `upload.toSChapter(labelSuffix)` using `formatChapterLabels(labelTemplate, labels)` and `groupNames.joinToString(" • ")`.
   - Always pads `null` scanlators with `'\u200B'` when any kept chapter has a non-null scanlator (app treats `null` scanlator as "unknown" otherwise).
-- Adapter & variables (`CHAPTER_RULE_VARIABLES = STANDARD_CHAPTER_RULE_VARIABLES`, 47 typed entries):
+- Adapter & variables (`CHAPTER_RULE_VARIABLES = STANDARD_CHAPTER_RULE_VARIABLES`, 50 typed entries):
   - `group` and `scanlator` both bind `groupExpressionValue` (`" & "`-joined group names so `hasGroup()` splits co-uploaders cleanly).
-  - `chapter` (`displayName`), `source` (API `source` string), `number` (`Double?` via exact decimal string conversion, `null` on volumes), `volume` (`Double?`, also drives `volumeKey` per-volume bucketing), `isVolume` (`Boolean`), `pages` (API `pageCount`, `null` on volumes), `partial` (`false`), `groupRank` (0-based `preferredRank`), `ageDays`, the 15 bucket facts, and the 5 series baselines (`seriesChapterCount`, `seriesMedianPages`, `seriesMedianWidth`, `seriesMedianMbPerPage`, `groupChapters`).
+  - `chapter` (`displayName`), `source` (API `source` string), `number` (`Double?` via exact decimal string conversion, `null` on volumes), `volume` (`Double?`, also drives `volumeKey` per-volume bucketing), `isVolume` (`Boolean`), `pages` (API `pageCount`, `null` on volumes), `partial` (`false`), `groupRank` (0-based `preferredRank`), `ageDays`, the 18 bucket facts, and the 5 series baselines (`seriesChapterCount`, `seriesMedianPages`, `seriesMedianWidth`, `seriesMedianMbPerPage`, `groupChapters`).
   - Toonkotsu compatibility stubs (`slug`, `size`, `width`, `likes`, `sourceRank`, `isAlt`) bind typed `null` or `false` (`preferredSources` binds `emptyList()`) so ported rules with null guards work unchanged.
 - Prefs: `pref_chapter_mode` (chapters/volumes/both),
   `pref_preferred_scanlators` (defaults to `DEFAULT_PREFERRED_SCANLATORS` official publishers),

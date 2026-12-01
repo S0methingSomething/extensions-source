@@ -32,6 +32,9 @@ public enum class RuleKind {
     /** `dedupSticky:` sticky-group score margin rule. */
     DEDUP_STICKY,
 
+    /** `unitScore:` Pass-2 cluster score rule. */
+    UNIT_SCORE,
+
     /** `candidate:` gate rule; all of them must hold for an item to be eligible. */
     CANDIDATE,
 
@@ -84,6 +87,8 @@ public data class Explanation(
     val dedupKey: Any? = null,
     val dedupUnit: Any? = null,
     val dedupSticky: Double? = null,
+    val dedupStickyDwell: Int? = null,
+    val unitScore: Double? = null,
 )
 
 internal fun normalizeDedupKey(value: Any?): Any? = when (value) {
@@ -105,6 +110,12 @@ internal fun normalizeDedupSticky(value: Any?): Double? = when (value) {
     else -> throw SelExprException("Expected a numeric dedupSticky margin")
 }
 
+internal fun normalizeUnitScore(value: Any?): Double? = when (value) {
+    null -> null
+    is Number -> Values.asNumber(value).takeIf { it.isFinite() }
+    else -> throw SelExprException("Expected a numeric unitScore")
+}
+
 internal fun evaluateGatedKeyRules(
     rules: List<DedupKeyRule>,
     evaluate: (ExprNode) -> Any?,
@@ -119,22 +130,41 @@ internal fun evaluateGatedKeyRules(
     return result
 }
 
+internal fun evaluateDedupSticky(
+    rules: List<DedupKeyRule>,
+    evaluate: (ExprNode) -> Any?,
+): Pair<Double?, Int?> {
+    var margin: Double? = null
+    var dwell: Int? = null
+    for (rule in rules) {
+        if (rule.gate == null || Values.isTruthy(evaluate(rule.gate))) {
+            margin = normalizeDedupSticky(evaluate(rule.expression))
+            dwell = rule.dwell
+        }
+    }
+    return margin to dwell
+}
+
 internal fun explainGatedRules(
     rules: List<DedupKeyRule>,
     kind: RuleKind,
     evaluate: (ExprNode) -> Any?,
     normalize: (Any?) -> Any?,
     traces: MutableList<RuleTrace>,
-): Any? {
+): Pair<Any?, Int?> {
     var result: Any? = null
+    var dwell: Int? = null
     for (rule in rules) {
         val rawValue = normalize(evaluate(rule.rawExpression))
         val active = rule.gate == null || Values.isTruthy(evaluate(rule.gate))
         val activeValue = if (active) normalize(evaluate(rule.expression)) else null
-        if (active) result = activeValue
+        if (active) {
+            result = activeValue
+            dwell = rule.dwell
+        }
         traces += RuleTrace(rule.id, rule.description, kind, null, null, null, active && activeValue != null, !active && rawValue != null)
     }
-    return result
+    return result to dwell
 }
 
 internal fun explainScoreRules(

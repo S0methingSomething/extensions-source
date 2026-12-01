@@ -2,6 +2,7 @@ package keiyoushi.lib.selexpr
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -1137,5 +1138,438 @@ class SelExprTest {
         val nullRules = SelExpr.compile("dedupSticky: isVolume ? null : 50", schema)
         assertNull(nullRules.dedupSticky(mapOf("isVolume" to true)))
         assertEquals(50.0, nullRules.dedupSticky(mapOf("isVolume" to false)))
+    }
+
+    @Test
+    fun `extract extractNum toNum and when else chains work as expected`() {
+        val schema = mapOf(
+            "chapter" to VariableType.STRING,
+            "type" to VariableType.STRING,
+            "pages" to VariableType.NUMBER,
+        )
+        val rules = SelExpr.compile(
+            """
+            when type == 'Manhwa' {
+                score('kind'): 100
+            } else when type == 'Manga' {
+                score('kind'): 50
+            } else {
+                score('kind'): 10
+            }
+            let part = extractNum(chapter, '/part\\s*(\\d+)/i')
+            let tag = extract(chapter, '/\\[([A-Za-z]+)\\]/')
+            let rawNum = toNum(' 42.50 ')
+            score('parsed'): (part ?? 0) + (tag == 'HQ' ? 5 : 0) + (rawNum ?? 0) + (toNum('bad') ?? 0)
+            """.trimIndent(),
+            schema,
+        )
+
+        assertEquals(150.5, rules.score(mapOf("type" to "Manhwa", "chapter" to "Ch 10 Part 3 [HQ]", "pages" to 20)), 1e-6)
+        assertEquals(92.5, rules.score(mapOf("type" to "Manga", "chapter" to "Ch 10", "pages" to 20)), 1e-6)
+        assertEquals(52.5, rules.score(mapOf("type" to "OEL", "chapter" to "Ch 10", "pages" to 20)), 1e-6)
+
+        val specialized = rules.specialize(mapOf("type" to "Manga"))
+        assertEquals(92.5, specialized.score(mapOf("chapter" to "Ch 10", "pages" to 20)), 1e-6)
+
+        // Single-line when/else chain and malformed/unquoted extract regex checks.
+        val singleLine = SelExpr.compile(
+            "when type == 'A' { 10: true } else when type == 'B' { 5: true } else { 1: true }",
+            schema,
+        )
+        assertEquals(5.0, singleLine.score(mapOf("type" to "B")), 1e-6)
+        assertEquals(1.0, singleLine.score(mapOf("type" to "C")), 1e-6)
+
+        assertThrows(SelExprException::class.java) {
+            SelExpr.compile("score: extractNum(chapter, chapter)", schema)
+        }
+        assertThrows(SelExprException::class.java) {
+            SelExpr.compile("score: extract(chapter, '/([/')", schema)
+        }
+        assertThrows(SelExprException::class.java) {
+            SelExpr.compile("else { 1: true }", schema)
+        }
+    }
+
+    @Test
+    fun `views lambda aggregates unitScore and dedupSticky dwell compile validate and evaluate`() {
+        val schema = mapOf(
+            "group" to VariableType.STRING,
+            "number" to VariableType.NUMBER,
+            "volume" to VariableType.NUMBER,
+            "pages" to VariableType.NUMBER,
+            "partial" to VariableType.BOOLEAN,
+            "type" to VariableType.STRING,
+        )
+
+        // Compile-time guards: candidate cannot use views; unit/slot only allowed in unitScore; unknown u.field rejected.
+        assertThrows(SelExprException::class.java) {
+            SelExpr.compile("candidate: count(series, u -> u.pages > 0) > 1", schema)
+        }
+        assertThrows(SelExprException::class.java) {
+            SelExpr.compile("score: sum(unit, u -> u.pages)", schema)
+        }
+        assertThrows(SelExprException::class.java) {
+            SelExpr.compile("score: sum(slot, u -> u.score)", schema)
+        }
+        assertThrows(SelExprException::class.java) {
+            SelExpr.compile("score: count(series, u -> u.nonexistent > 0)", schema)
+        }
+        assertThrows(SelExprException::class.java) {
+            SelExpr.compile("unitScore: u.pages > 0 ? 1 : 0", schema) // u cannot leak outside lambda
+        }
+        assertThrows(SelExprException::class.java) {
+            SelExpr.compile("dedupSticky(dwell = 0): 50", schema)
+        }
+
+        val rules = SelExpr.compile(
+            """
+            dedupSticky(dwell = 3): 120
+            score('base'): median(series, u -> u.pages) + count(sameGroup, u -> not u.partial) + (any(bucket, u -> u.group == 'Official') ? 10 : 0) + sum(bucketAt(floor(number) - 1), u -> u.pages) + distinctCount(window(floor(number)), u -> u.group) + (all(sameBucketGroup, u -> u.pages >= 5) ? 1 : 0) + minOf(sameNumber, u -> u.pages) + maxOf(sameNumber, u -> u.pages) + avg(sameNumber, u -> u.pages)
+            unitScore('cluster'): minOf(unit, u -> u.score) + sum(unit, u -> u.pages) - count(slot, u -> u.partial)
+            """.trimIndent(),
+            schema,
+        )
+
+        assertTrue(rules.usesViews)
+        assertTrue(rules.hasUnitScoreRules)
+        assertTrue(rules.policyDependsOn("pages"))
+
+        val items = listOf(
+            mapOf("group" to "A", "number" to 1.0, "volume" to null, "pages" to 20, "partial" to false, "type" to "Manga"),
+            mapOf("group" to "Official", "number" to 2.1, "volume" to null, "pages" to 10, "partial" to false, "type" to "Manga"),
+            mapOf("group" to "Official", "number" to 2.2, "volume" to null, "pages" to 12, "partial" to false, "type" to "Manga"),
+            mapOf("group" to "B", "number" to 2.0, "volume" to null, "pages" to 25, "partial" to true, "type" to "Manga"),
+        )
+        val specialized = rules.specialize(mapOf("type" to "Manga"))
+        val viewItems = items.map { row ->
+            val f = specialized.newFrame()
+            row.forEach { (k, v) -> if (k in specialized.variables) f.set(k, v) }
+            f.captureViewItem(row["number"] as? Double, null, row["group"] as? String)
+        }
+        val ctx = specialized.createSeriesViewContext(viewItems)
+        val f = specialized.newFrame()
+        items.forEachIndexed { idx, row ->
+            f.clear()
+            row.forEach { (k, v) -> if (k in specialized.variables) f.set(k, v) }
+            f.bindSeriesView(ctx, idx)
+            val s = specialized.score(f)
+            viewItems[idx].setScore(s)
+        }
+        // Check ch 2.1 item:
+        // series median pages of [20, 10, 12, 25] = 16.0
+        // sameGroup ('Official') non-partial count = 2
+        // any(bucket, Official) = true -> +10
+        // sum(bucketAt(1), pages) = 20
+        // distinctCount(window(2), group) = 2 ('Official', 'B')
+        // all(sameBucketGroup, pages>=5) = true -> +1
+        // sameNumber (2.1): minOf=10, maxOf=10, avg=10 -> +30
+        // Total = 16 + 2 + 10 + 20 + 2 + 1 + 30 = 81.0
+        val ch21Score = f.run {
+            clear()
+            items[1].forEach { (k, v) -> if (k in specialized.variables) set(k, v) }
+            bindSeriesView(ctx, 1)
+            specialized.score(this)
+        }
+        assertEquals(81.0, ch21Score, 1e-6)
+
+        val unitScore = specialized.evaluateUnitScore(f, listOf(viewItems[1], viewItems[2]), listOf(viewItems[1], viewItems[2], viewItems[3]))
+        // minOf(unit, score) + (10+12=22) - count(slot, partial=true -> 1)
+        val expectedMin = minOf(ch21Score, specialized.score(f.apply {
+            clear()
+            items[2].forEach { (k, v) -> if (k in specialized.variables) set(k, v) }
+            bindSeriesView(ctx, 2)
+        }))
+        assertEquals(expectedMin + 22.0 - 1.0, requireNotNull(unitScore), 1e-6)
+
+        val dwellPair = specialized.dedupStickyWithDwell(f)
+        assertEquals(120.0, dwellPair.first)
+        assertEquals(3, dwellPair.second)
+
+        val explained = specialized.explain(f)
+        assertEquals(3, explained.dedupStickyDwell)
+    }
+
+    @Test
+    fun `views nested lambdas empty aggregates volume collision and syntax edge cases`() {
+        val schema = mapOf(
+            "group" to VariableType.STRING,
+            "number" to VariableType.NUMBER,
+            "volume" to VariableType.STRING,
+            "pages" to VariableType.NUMBER,
+            "partial" to VariableType.BOOLEAN,
+            "chapter" to VariableType.STRING,
+        )
+
+        // Malformed when/else, dedupSticky(dwell=...), aggregate/view/lambda syntax errors.
+        val invalidPrograms = listOf(
+            "when number > 0 { 1: true } else 2: true",
+            "when number > 0 { 1: true } else",
+            "when number > 0 { 1: true } else { 1: true } else { 2: true }",
+            "dedupSticky(bad = 2): 10",
+            "dedupSticky('id', dwell = 0): 10",
+            "unitScore: true",
+            "score: count(number, u -> u.pages > 0)",
+            "score: sum(series)",
+            "score: avg(series, x)",
+            "score: sum(series, u -> sum(bucket, u -> u.pages))",
+            "score: sum(window(sum(series, u -> u.pages)), u -> u.pages)",
+            "score: sum(window(u -> u.pages), u -> u.pages)",
+            "score: sum(bucketAt(1, 2), u -> u.pages)",
+            "score: sum(series, a -> sum(series, b -> sum(series, c -> sum(series, d -> sum(series, e -> sum(series, f -> sum(series, g -> sum(series, h -> sum(series, i -> i.pages)))))))))",
+        )
+        invalidPrograms.forEach { src ->
+            assertThrows(src, SelExprException::class.java) {
+                SelExpr.compile(src, schema)
+            }
+        }
+
+        // Bodyless count(view), empty bucketAt, nested lambdas (outerHostVariables / lambdaMask != 0),
+        // volume collision isolation in views, fallback evaluation without SeriesViewContext,
+        // and Values.call direct branches for extract/extractNum/toNum.
+        val rules = SelExpr.compile(
+            """
+            let dyn = count(series)
+            score('agg'): (
+                dyn +
+                count(bucket) +
+                (avg(bucketAt(-1), u -> u.pages) ?? -1) +
+                (minOf(bucketAt(99), u -> u.pages) ?? -2) +
+                (maxOf(bucketAt(99), u -> u.pages) ?? -3) +
+                (median(bucketAt(99), u -> u.pages) ?? -4) +
+                sum(bucketAt(99), u -> u.pages) +
+                (any(bucket, u -> u.group == 'Missing') ? 10 : 0) +
+                (all(bucket, u -> u.pages > 100) ? 10 : 0) +
+                (any(series, a -> any(sameGroup, b -> b.pages == a.pages)) ? 1 : 0) +
+                count(sameBucketGroup, u -> u.pages == pages) +
+                sum(window(volume), u -> u.pages)
+            )
+            unitScore('u'): when_val
+            """.trimIndent().replace("when_val", "avg(unit, u -> u.score)"),
+            schema,
+        )
+
+        // Fallback evaluation without SeriesViewContext.
+        val standalone = rules.newFrame().apply {
+            mapOf("group" to "A", "number" to 1.0, "volume" to "1", "pages" to 10.0).forEach { (k, v) ->
+                if (k in rules.variables) set(k, v)
+            }
+        }
+        // dyn=1, count(bucket)=1, avg/min/max/median=-10, sum=0, any=0, all=0, nested=0, sameBucketGroup=0, window=0 -> -8
+        assertEquals(-8.0, rules.score(standalone), 1e-6)
+        assertNull(rules.unitScore(standalone))
+        assertNull(rules.explain(standalone).unitScore)
+
+        // With volume collision: Ch 1 exists in Vol 1 and Vol 2 -> buckets isolated!
+        val rows = listOf(
+            mapOf("group" to "A", "number" to 1.0, "volume" to "1", "pages" to 10.0, "partial" to false, "chapter" to "Ch 1"),
+            mapOf("group" to "B", "number" to 1.0, "volume" to "2", "pages" to 15.0, "partial" to false, "chapter" to "Ch 1"),
+            mapOf("group" to "A", "number" to 2.0, "volume" to "1", "pages" to 11.0, "partial" to false, "chapter" to "Ch 2"),
+            mapOf("group" to "A", "number" to 2.1, "volume" to null, "pages" to null, "partial" to false, "chapter" to "Ch 2.1"),
+        )
+        val viewItems = rows.map { row ->
+            val f = rules.newFrame()
+            row.forEach { (k, v) -> if (k in rules.variables) f.set(k, v) }
+            f.captureViewItem(row["number"] as? Double, row["volume"] as? String, row["group"] as? String)
+        }
+        val ctx = rules.createSeriesViewContext(viewItems)
+        assertTrue(ctx.hasVolumeCollision)
+
+        val frame = rules.newFrame()
+        rows.forEachIndexed { idx, row ->
+            frame.clear()
+            row.forEach { (k, v) -> if (k in rules.variables) frame.set(k, v) }
+            frame.bindSeriesView(ctx, idx)
+            val s = rules.score(frame)
+            viewItems[idx].setScore(s)
+        }
+        assertNotNull(rules.evaluateUnitScore(frame, listOf(viewItems[0]), listOf(viewItems[0], viewItems[1])))
+        frame.clusterUnitItems = listOf(viewItems[0].data)
+        frame.clusterSlotItems = listOf(viewItems[0].data)
+        assertNotNull(rules.explain(frame).unitScore)
+        frame.clusterUnitItems = null
+        frame.clusterSlotItems = null
+    }
+
+    @Test
+    fun `extract extractNum and toNum cover null non-match and optional capture edges`() {
+        assertEquals("99", Values.call("extract", listOf("ch 99", "/ch (\\d+)/")))
+        assertEquals("99", Values.call("extract", listOf("ch 99", "/\\d+/")))
+        assertEquals("ch ", Values.call("extract", listOf("ch ", "/ch (\\d+)?/")))
+        assertNull(Values.call("extract", listOf(null, "/(\\d+)/")))
+        assertNull(Values.call("extract", listOf("ch 99", null)))
+        assertNull(Values.call("extract", listOf("abc", "/(\\d+)/")))
+        assertEquals(99.0, Values.call("extractNum", listOf("ch 99", "/ch (\\d+)/")))
+        assertEquals(99.0, Values.call("extractNum", listOf("ch 99", "/\\d+/")))
+        assertNull(Values.call("extractNum", listOf("ch ", "/ch (\\d+)?/")))
+        assertNull(Values.call("extractNum", listOf(null, "/(\\d+)/")))
+        assertNull(Values.call("extractNum", listOf("ch 99", null)))
+        assertNull(Values.call("extractNum", listOf("abc", "/(\\d+)/")))
+        assertNull(Values.call("extractNum", listOf("ch xx", "/ch (\\w+)/")))
+        assertEquals(12.5, Values.call("toNum", listOf(12.5)))
+        assertNull(Values.call("toNum", listOf(Double.NaN)))
+        assertNull(Values.call("toNum", listOf("not-a-number")))
+
+        val textRules = SelExpr.compile(
+            """dedupKey: [extract(chapter, '/\\d+/'), extractNum(chapter, '/\\w+/')]""",
+            mapOf("chapter" to VariableType.STRING),
+        )
+        assertEquals(listOf(null, null), textRules.dedupKey(mapOf("chapter" to null)))
+        assertEquals(listOf("99", 99.0), textRules.dedupKey(mapOf("chapter" to "99")))
+        assertEquals(listOf(null, null), textRules.dedupKey(mapOf("chapter" to "abc")))
+    }
+
+    @Test
+    fun `views null metadata syntax errors and specialization cover edge branches`() {
+        val schema = mapOf(
+            "group" to VariableType.STRING,
+            "number" to VariableType.NUMBER,
+            "volume" to VariableType.STRING,
+            "pages" to VariableType.NUMBER,
+            "partial" to VariableType.BOOLEAN,
+            "chapter" to VariableType.STRING,
+            "type" to VariableType.STRING,
+        )
+
+        val badInputs = listOf(
+            "dedupSticky(): 10",
+            "dedupSticky(123): 10",
+            "dedupSticky(dwell 2): 10",
+            "dedupSticky(dwell = 'x'): 10",
+            "dedupSticky(dwell = 1.5): 10",
+            "dedupSticky(dwell = 99999999999): 10",
+            "dedupSticky(dwell = 2, dwell = 3): 10",
+            "dedupSticky('id' dwell = 2): 10",
+            "score(dwell = 2): 10",
+            "score('id', dwell = 2): 10",
+            "score('id' 'bad'): 10",
+            "score: extract(chapter)",
+            "score: extractNum(chapter, '/([/')",
+            "score: extractNum(chapter, chapter)",
+            "score: toNum()",
+            "score: sum(series, 123 -> 1)",
+            "score: sum(series, u u.pages)",
+            "score: count(series, u -> u.pages)",
+            "score: sum(series, u -> u.partial)",
+            "score: sum(series, pages -> 1)",
+            "score: distinctCount(series, u -> u.nonexistent)",
+            "when number > 0 { 1: true } else bad { 2: true }",
+            "when number > 0 { 1: true } else if number < 0 { 2: true }",
+        )
+        badInputs.forEach { src ->
+            assertThrows(src, SelExprException::class.java) {
+                SelExpr.compile(src, schema)
+            }
+        }
+
+        val rules = SelExpr.compile(
+            """
+            dedupSticky('stick', dwell = 2) "sticky reason": 100
+            let sCount = count(series)
+            when type == 'Manga' {
+                score('v'): sCount + (any(series, u -> u.type == 'Manga') ? 5 : 0) + distinctCount(series, u -> u.volume) + count(sameGroup, u -> u.pages > 0) + count(sameBucketGroup, u -> u.pages > 0) + count(sameNumber, u -> u.pages > 0) + count(bucketAt(1), u -> u.pages > 0) + sum(window(floor(number)), u -> u.pages)
+            } else {
+                score('v'): 0
+            }
+            when type == 'Manga' {
+                unitScore('u') "unit reason": avg(unit, u -> u.score) + count(slot, u -> u.pages > 0)
+            }
+            allow 'u': number == 999
+            """.trimIndent(),
+            schema,
+        )
+        val spec = rules.specialize(mapOf("type" to "Manga"))
+
+        // Items include blank/null volume, blank/null group, null/NaN/-1 chapterNumber to cover all ViewContext guards.
+        val rows = listOf(
+            mapOf("group" to "", "number" to null, "volume" to "  ", "pages" to 10.0, "type" to "Manga"),
+            mapOf("group" to null, "number" to -1.0, "volume" to null, "pages" to 12.0, "type" to "Manga"),
+            mapOf("group" to "A", "number" to Double.NaN, "volume" to "1", "pages" to 14.0, "type" to "Manga"),
+            mapOf("group" to "A", "number" to 0.0, "volume" to "1", "pages" to 16.0, "type" to "Manga"),
+            mapOf("group" to "B", "number" to 1.0, "volume" to "", "pages" to 20.0, "type" to "Manga"),
+        )
+        val viewItems = rows.map { row ->
+            val f = spec.newFrame()
+            row.forEach { (k, v) -> if (k in spec.variables) f.set(k, v) }
+            f.captureViewItem(row["number"] as? Double, row["volume"] as? String, row["group"] as? String)
+        }
+        val ctx = spec.createSeriesViewContext(viewItems)
+        val frame = spec.newFrame()
+        rows.forEachIndexed { idx, row ->
+            frame.clear()
+            row.forEach { (k, v) -> if (k in spec.variables) frame.set(k, v) }
+            frame.bindSeriesView(ctx, idx)
+            val s = spec.score(frame)
+            viewItems[idx].setScore(s)
+        }
+        // Row 0 has null number and blank group -> sameGroup/sameBucketGroup/sameNumber/window all empty!
+        assertTrue(viewItems[0].data.score.isFinite())
+        assertTrue(viewItems[3].data.score.isFinite())
+
+        // Test unitScore with allow suppression on number=999 vs active on number=1.0
+        frame.clear()
+        frame.set("number", 999.0)
+        frame.bindSeriesView(ctx, 4)
+        frame.clusterUnitItems = listOf(viewItems[4].data)
+        frame.clusterSlotItems = listOf(viewItems[4].data)
+        assertNull(spec.unitScore(frame))
+        assertNull(spec.explain(frame).unitScore)
+        assertEquals(2, spec.explain(frame).dedupStickyDwell)
+
+        frame.set("number", 1.0)
+        assertNotNull(spec.evaluateUnitScore(frame, listOf(viewItems[4]), listOf(viewItems[3], viewItems[4])))
+        frame.clusterUnitItems = listOf(viewItems[4].data)
+        frame.clusterSlotItems = listOf(viewItems[3].data, viewItems[4].data)
+        assertNotNull(spec.explain(frame).unitScore)
+        frame.clusterUnitItems = null
+        frame.clusterSlotItems = null
+    }
+
+    @Test
+    fun `volume collision unbound frame and unitScore null NaN branches`() {
+        val schema = mapOf(
+            "group" to VariableType.STRING,
+            "number" to VariableType.NUMBER,
+            "volume" to VariableType.STRING,
+            "pages" to VariableType.NUMBER,
+        )
+        val extraRules = SelExpr.compile(
+            """
+            dedupKey: [volume, number]
+            score: count(bucketAt(-1)) + count(bucketAt(sqrt(-1))) + count(bucketAt(999)) + count(window(number == 1 ? null : number)) + count(window(number + 999)) + count(series) + count(bucket) + count(sameNumber) + count(sameGroup) + count(sameBucketGroup)
+            unitScore: number == 999 ? null : (number == 888 ? sqrt(-1) : avg(unit, u -> u.score))
+            """.trimIndent(),
+            schema,
+        )
+
+        // Standalone frame without bindSeriesView covers ViewContext == null fallbacks.
+        val unboundFrame = extraRules.newFrame()
+        unboundFrame.set("number", 1.0)
+        unboundFrame.set("volume", "1")
+        assertTrue(extraRules.score(unboundFrame).isFinite())
+
+        val collidedRows = listOf(
+            mapOf("group" to "A", "number" to 1.0, "volume" to "1", "pages" to 10.0),
+            mapOf("group" to "B", "number" to 1.0, "volume" to "2", "pages" to 12.0),
+        )
+        val collidedItems = collidedRows.map { r ->
+            val ef = extraRules.newFrame()
+            r.forEach { (k, v) -> if (k in extraRules.variables) ef.set(k, v) }
+            ef.captureViewItem(r["number"] as? Double, r["volume"] as? String, r["group"] as? String)
+        }
+        val collidedCtx = extraRules.createSeriesViewContext(collidedItems)
+        assertTrue(collidedCtx.hasVolumeCollision)
+        val ef = extraRules.newFrame()
+        ef.set("number", 1.0)
+        ef.set("volume", "1")
+        ef.bindSeriesView(collidedCtx, 0)
+        assertEquals(listOf("1", 1.0), extraRules.dedupKey(ef))
+        assertTrue(extraRules.score(ef).isFinite())
+        ef.set("number", 999.0)
+        ef.clusterUnitItems = listOf(collidedItems[0].data)
+        assertNull(extraRules.unitScore(ef))
+        ef.set("number", 888.0)
+        assertNull(extraRules.unitScore(ef))
+        ef.clusterUnitItems = null
+        assertNotNull(extraRules.evaluateUnitScore(ef, listOf(collidedItems[0]), listOf(collidedItems[0])))
     }
 }

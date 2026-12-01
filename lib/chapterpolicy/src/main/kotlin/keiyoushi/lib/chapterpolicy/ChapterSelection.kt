@@ -134,12 +134,18 @@ public fun <T> deduplicateByKey(
     winnerComparator: Comparator<T>,
 ): List<T> = deduplicateClusters(items, keyOf, winnerComparator)
 
+private const val DEFAULT_STICKY_DWELL = 2
+
+private val GENERIC_CLUSTER_GROUPS = setOf("unknown", "anonymous", "no group", "none", "n/a")
+
 /** Sticky-group hysteresis configuration for [deduplicateClusters]. */
 public class ClusterStickyConfig<T>(
     public val scoreOf: (T) -> Double,
     public val groupOf: (T) -> String?,
     public val marginOf: (T) -> Double?,
     public val orderKeyOf: (T) -> Double? = { null },
+    public val volumeOrderKeyOf: (T) -> Double? = { null },
+    public val dwellOf: (T) -> Int? = { null },
 )
 
 private class ClusterUnit<T>(
@@ -153,10 +159,12 @@ private class ClusterUnit<T>(
 private class ClusterSlot<T>(
     val units: List<ClusterUnit<T>>,
     val orderKey: Double?,
+    val volumeOrderKey: Double?,
 )
 
 /**
- * Atomic split-cluster deduplication with optional sticky-group hysteresis.
+ * Atomic split-cluster deduplication with optional sticky-group hysteresis and
+ * cluster-level Pass-2 unit scoring.
  *
  * Items with a `null` [keyOf] are left unmerged in their original positions.
  * Non-null slots are partitioned into atomic units by [unitOf] (with `null`
@@ -169,6 +177,7 @@ public fun <T> deduplicateClusters(
     winnerComparator: Comparator<T>,
     unitOf: (T) -> Any? = { null },
     sticky: ClusterStickyConfig<T>? = null,
+    unitScoreOf: ((slotItems: List<T>, unitItems: List<T>) -> Double)? = null,
 ): List<T> {
     if (items.size <= 1) return items
     val survivors = IdentityHashMap<T, Boolean>(items.size)
@@ -183,8 +192,9 @@ public fun <T> deduplicateClusters(
     }
     if (slotBuckets.isEmpty()) return items
 
+    val useUnitScore = sticky != null || unitScoreOf != null
     val unitComparator = Comparator<ClusterUnit<T>> { a, b ->
-        if (sticky != null) {
+        if (useUnitScore) {
             val scoreCmp = ChapterSelection.compareScoresDescending(a.unitScore, b.unitScore)
             if (scoreCmp != 0) return@Comparator scoreCmp
         }
@@ -205,7 +215,11 @@ public fun <T> deduplicateClusters(
         val units = unitBuckets.values.map { unitItems ->
             val best = unitItems.minWith(winnerComparator)
             val weakest = if (unitItems.size == 1) best else unitItems.maxWith(winnerComparator)
-            val unitScore = if (sticky == null) 0.0 else unitItems.minOf(sticky.scoreOf)
+            val unitScore = when {
+                unitScoreOf != null -> unitScoreOf(slotItems, unitItems)
+                sticky != null -> unitItems.minOf(sticky.scoreOf)
+                else -> 0.0
+            }
             val groupKey = if (sticky == null) {
                 null
             } else {
@@ -214,45 +228,100 @@ public fun <T> deduplicateClusters(
             ClusterUnit(unitItems, best, weakest, groupKey, unitScore)
         }
         val orderKey = sticky?.let { cfg -> slotItems.mapNotNull(cfg.orderKeyOf).minOrNull() }
-        ClusterSlot(units, orderKey)
+        val volumeOrderKey = sticky?.let { cfg -> slotItems.mapNotNull(cfg.volumeOrderKeyOf).minOrNull() }
+        ClusterSlot(units, orderKey, volumeOrderKey)
     }
 
     val orderedSlots = if (sticky == null) {
         slots
     } else {
         slots.withIndex().sortedWith { l, r ->
-            val lo = l.value.orderKey
-            val ro = r.value.orderKey
-            when {
-                lo == ro -> l.index.compareTo(r.index)
-                lo == null -> 1
-                ro == null -> -1
-                else -> lo.compareTo(ro)
-            }
+            compareNullableDouble(l.value.volumeOrderKey, r.value.volumeOrderKey)
+                .takeIf { it != 0 }
+                ?: compareNullableDouble(l.value.orderKey, r.value.orderKey)
+                    .takeIf { it != 0 }
+                ?: l.index.compareTo(r.index)
         }.map { it.value }
     }
 
     var activeGroup: String? = null
+    var pendingGroup: String? = null
+    var streak = 0
     for (slot in orderedSlots) {
         val topUnit = slot.units.minWith(unitComparator)
         val chosen = if (sticky != null && activeGroup != null) {
             val activeUnit = slot.units.filter { it.groupKey == activeGroup }.minWithOrNull(unitComparator)
-            if (activeUnit != null && activeUnit !== topUnit && shouldStick(topUnit, activeUnit, sticky.marginOf)) {
-                activeUnit
-            } else {
-                topUnit
+            when {
+                topUnit.groupKey == activeGroup -> {
+                    pendingGroup = null
+                    streak = 0
+                    topUnit
+                }
+                activeUnit != null && shouldStick(topUnit, activeUnit, sticky.marginOf) -> {
+                    pendingGroup = null
+                    streak = 0
+                    activeUnit
+                }
+                else -> {
+                    val challenger = topUnit.groupKey
+                    val dwell = effectiveDwell(topUnit, activeUnit, sticky.dwellOf)
+                    if (challenger == null) {
+                        pendingGroup = null
+                        streak = 0
+                    } else {
+                        if (challenger == pendingGroup) streak++ else streak = 1
+                        pendingGroup = challenger
+                        if (streak >= dwell) {
+                            activeGroup = challenger
+                            pendingGroup = null
+                            streak = 0
+                        }
+                    }
+                    topUnit
+                }
             }
         } else {
+            if (sticky != null && topUnit.groupKey != null) {
+                activeGroup = topUnit.groupKey
+                pendingGroup = null
+                streak = 0
+            }
             topUnit
         }
-        if (sticky != null) activeGroup = chosen.groupKey
         for (item in chosen.items) survivors[item] = true
     }
 
     return items.filter { it in survivors }
 }
 
-private fun normalizeClusterGroup(group: String?): String? = group?.trim()?.takeIf(String::isNotEmpty)?.lowercase(Locale.ROOT)
+private fun compareNullableDouble(l: Double?, r: Double?): Int = when {
+    l == r -> 0
+    l == null -> 1
+    r == null -> -1
+    else -> l.compareTo(r)
+}
+
+private fun normalizeClusterGroup(group: String?): String? = group
+    ?.trim()
+    ?.takeIf(String::isNotEmpty)
+    ?.lowercase(Locale.ROOT)
+    ?.takeUnless { it in GENERIC_CLUSTER_GROUPS }
+
+private fun <T> effectiveDwell(
+    topUnit: ClusterUnit<T>,
+    activeUnit: ClusterUnit<T>?,
+    dwellOf: (T) -> Int?,
+): Int {
+    val topDwell = topUnit.items.mapNotNull(dwellOf).minOrNull()
+    val activeDwell = activeUnit?.items?.mapNotNull(dwellOf)?.minOrNull()
+    val resolved = when {
+        topDwell != null && activeDwell != null -> minOf(topDwell, activeDwell)
+        topDwell != null -> topDwell
+        activeDwell != null -> activeDwell
+        else -> DEFAULT_STICKY_DWELL
+    }
+    return resolved.coerceAtLeast(1)
+}
 
 private fun <T> shouldStick(
     topUnit: ClusterUnit<T>,

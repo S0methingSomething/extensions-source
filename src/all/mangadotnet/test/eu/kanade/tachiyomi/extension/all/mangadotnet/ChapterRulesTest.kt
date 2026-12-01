@@ -614,7 +614,7 @@ class ChapterRulesTest {
             dedup: !isVolume and number >= 0
             dedupKey: floor(number)
             dedupUnit: frac(number) > 0 ? group : null
-            dedupSticky: 100
+            dedupSticky(dwell = 1): 100
             score: (group == 'Official' ? 950 : 0) + (group == 'GroupA' ? 800 : 0) + (group == 'GroupB' ? 750 : 0) + (group == 'GroupB' and bucketDecimalPagesSum > 0 ? 200 : 0)
             """.trimIndent(),
             CHAPTER_RULE_VARIABLES,
@@ -643,5 +643,44 @@ class ChapterRulesTest {
 
         val ids = result.map { it.url.parseAs<ChapterUrl>().id }
         assertEquals(listOf("1-off", "2-b1", "2-b2", "2-b3", "3-b", "4-a", "5-off"), ids)
+    }
+
+    @Test
+    fun `option 2 views unitScore sticky dwell and volume collision work end to end on mangadot`() = runTest {
+        val rules = SelExpr.compile(
+            """
+            dedup: !isVolume and number >= 0
+            dedupKey: floor(number)
+            dedupUnit: frac(number) > 0 ? group : null
+            dedupSticky(dwell = 2): 100
+            score: (group == 'GroupA' ? 600 : 500) + (isBucketCleanBody ? 20 : 0) + (any(series, u -> u.pages >= 30) ? 5 : 0)
+            unitScore: minOf(unit, u -> u.score) + (sum(unit, u -> u.pages) >= 20 ? 250 : 0)
+            """.trimIndent(),
+            CHAPTER_RULE_VARIABLES,
+        )
+
+        // Ch 1: GroupA locks in (605 vs 505).
+        // Ch 2: GroupA missing (1-slot gap), GroupB wins Ch 2 -> dwell=2 keeps activeGroup=GroupA!
+        // Ch 3: GroupA split (10+10=20p -> unitScore 625+250=875) vs GroupB full (20p -> 525) -> GroupA wins!
+        // Ch 4: GroupA (605) vs GroupB (605? no 505, let's give GroupA 605 vs GroupB 505) -> GroupA keeps lead!
+        val uploads = listOf(
+            upload(1f, "GroupA", "1-a", pageCount = 20),
+            upload(1f, "GroupB", "1-b", pageCount = 20),
+            upload(2f, "GroupB", "2-b", pageCount = 30),
+            upload(3.1f, "GroupA", "3-a1", pageCount = 10),
+            upload(3.2f, "GroupA", "3-a2", pageCount = 10),
+            upload(3f, "GroupB", "3-b", pageCount = 20),
+        )
+
+        val result = selectFinalChaptersAsync(
+            uploads = uploads,
+            rules = rules,
+            title = "Series",
+            preferredScanlators = emptyList(),
+            chapterFactory = ::TestChapter,
+        )
+
+        val ids = result.map { it.url.parseAs<ChapterUrl>().id }
+        assertEquals(listOf("1-a", "2-b", "3-a1", "3-a2"), ids)
     }
 }

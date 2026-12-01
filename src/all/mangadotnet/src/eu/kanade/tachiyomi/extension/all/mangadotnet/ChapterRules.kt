@@ -177,6 +177,8 @@ private fun finalizeChapters(
                 groupOf = { it.groupExpressionValue },
                 marginOf = { stickyMargins[it] },
                 orderKeyOf = { it.number?.toCleanDouble() },
+                volumeOrderKeyOf = { if (report.hasVolumeCollision) it.volume?.toCleanDouble() else null },
+                dwellOf = { report.dedupStickyDwell?.get(it) },
             )
         } else {
             null
@@ -185,7 +187,7 @@ private fun finalizeChapters(
             items = report.visible,
             keyOf = { upload ->
                 if (upload in policyDedupKeys) {
-                    policyDedupKeys[upload] ?: defaultDedupKey(upload)
+                    policyDedupKeys[upload] ?: defaultDedupKey(upload, report.hasVolumeCollision)
                 } else {
                     null
                 }
@@ -193,6 +195,7 @@ private fun finalizeChapters(
             winnerComparator = winnerComparator,
             unitOf = { upload -> report.dedupUnits?.get(upload) },
             sticky = stickyConfig,
+            unitScoreOf = report.unitScoreEvaluator,
         )
     } else {
         report.visible
@@ -213,9 +216,11 @@ private fun finalizeChapters(
     return finalChapters
 }
 
-private fun defaultDedupKey(upload: MangaDotUpload): Any? {
+private fun defaultDedupKey(upload: MangaDotUpload, hasVolumeCollision: Boolean): Any? {
     val number = upload.number ?: return null
-    return if (!upload.isVolume && number >= 0f) number.toCleanDouble() else null
+    if (upload.isVolume || number < 0f) return null
+    val num = number.toCleanDouble()
+    return if (hasVolumeCollision && upload.volumeKey != null) "${upload.volumeKey}:$num" else num
 }
 
 private fun Float.toCleanDouble(): Double = toString().toDouble()

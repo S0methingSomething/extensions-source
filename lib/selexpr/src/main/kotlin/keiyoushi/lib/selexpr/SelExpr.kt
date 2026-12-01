@@ -106,11 +106,26 @@ public fun Rules.dedupUnit(frame: EvaluationFrame): Any? = evaluateGatedKeyRules
 public fun Rules.dedupUnit(bindings: Map<String, Any?>): Any? = dedupUnit(bindFrame(bindings))
 
 /** Evaluates the active `dedupSticky:` score margin for [frame], or returns null. */
-public fun Rules.dedupSticky(frame: EvaluationFrame): Double? = evaluateGatedKeyRules(
-    rules = program.dedupStickyRules,
-    evaluate = { evaluate(it, frame) },
-    normalize = ::normalizeDedupSticky,
-) as Double?
+public fun Rules.dedupSticky(frame: EvaluationFrame): Double? = dedupStickyWithDwell(frame).first
 
 /** Evaluates the active `dedupSticky:` score margin for [bindings], or returns null. */
 public fun Rules.dedupSticky(bindings: Map<String, Any?>): Double? = dedupSticky(bindFrame(bindings))
+
+/** Evaluates the active `dedupSticky:` `(margin, dwell)` pair for [frame]. */
+public fun Rules.dedupStickyWithDwell(frame: EvaluationFrame): Pair<Double?, Int?> = evaluateDedupSticky(
+    rules = program.dedupStickyRules,
+    evaluate = { evaluate(it, frame) },
+)
+
+/** Evaluates the active `dedupSticky:` dwell count for [frame], or returns null. */
+public fun Rules.dedupStickyDwell(frame: EvaluationFrame): Int? = dedupStickyWithDwell(frame).second
+
+/** Evaluates the active `dedupSticky:` dwell count for [bindings], or returns null. */
+public fun Rules.dedupStickyDwell(bindings: Map<String, Any?>): Int? = dedupStickyDwell(bindFrame(bindings))
+
+/** Evaluates the active `unitScore:` rule for [frame], or returns null. */
+public fun Rules.unitScore(frame: EvaluationFrame): Double? = evaluateGatedKeyRules(
+    rules = program.unitScoreRules,
+    evaluate = { evaluate(it, frame) },
+    normalize = ::normalizeUnitScore,
+) as Double?

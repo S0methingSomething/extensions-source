@@ -31,8 +31,9 @@ keep: <boolean expr>                ANY true keep line overrides every hide line
 dedup: <boolean expr>               enables policy deduplication; items where true participate
 dedupKey: <expr>                    grouping/slot key for deduplication (null/NaN leaves item unmerged)
 dedupUnit: <expr>                   atomic cluster unit key within a dedup slot (null = single-item unit)
-dedupSticky: <numeric expr>         sticky-group score margin across ascending slots (null/<=0 disables)
+dedupSticky: <numeric expr>         sticky-group score margin across ascending slots (null/<=0 disables; optional dwell = N)
 score: <numeric expr>               contributes to the item's score (multiple score lines add up)
+unitScore: <numeric expr>           Pass-2 cluster score over unit/slot views (defaults to min item score)
 tier(<points>): <boolean expr>      tier system: if true, item's tier score is <points>
 veto(<points>): <boolean expr>      if true, subtracts <points> from the item's score
 <points>: <boolean expr>            legacy weighted line == veto(<points>)
@@ -63,24 +64,29 @@ score 'Legacy': 5                       // bare quoted name (no description)
   descriptions and weights surface in the `explain()` breakdown (see the main spec, Public API).
   Neither ids nor descriptions change matching semantics.
 
-**`when` blocks** gate a group of rules behind a shared boolean condition:
+**`when` / `else when` / `else` blocks** gate groups of rules behind mutually
+exclusive boolean conditions:
 
 ```
 when <boolean expr> {
-    score 5: group == 'Viz'
+    score('fmt'): 5
     hide: partial
 
     when number == 235 {       // blocks nest
         veto(50): true
     }
+} else when <boolean expr 2> {
+    score('fmt'): 2
+} else {
+    score('fmt'): 0
 }
 ```
 
-- The body may contain any rule kind (score/tier/veto/hide/candidate/label,
+- The body may contain any rule kind (`score`/`unitScore`/`tier`/`veto`/`hide`/
+  `keep`/`dedup`/`dedupKey`/`dedupUnit`/`dedupSticky`/`candidate`/`label`,
   weighted and bare rules, `let`, nested `when`, `allow`).
-- Every nested rule is compiled as `gate and rule` (or
-  `gate ? rule : 0.0` for exact scores), so gating is pure compile-time
-  composition — runtime cost is unchanged.
+- An `else when cond { ... }` branch gates with `(!prev1 and !prev2 and cond)`,
+  and `else { ... }` gates with `!(prev1 or prev2 ...)`.
 - `let` bindings declared inside a block remain visible after it.
 - The header expression must be boolean and may span lines (wrap in parens).
 - A `{` inside a string literal never opens a block; a variable named `when`
@@ -132,11 +138,20 @@ Semantics of the numeric kinds:
     unit wins its slot (ranked by weakest-link/min item score, then extension
     tie-breakers), **all** parts in that unit survive and all competing units in
     the slot are dropped.
-  - **`dedupSticky:`** specifies a non-negative score margin; walking slots in
-    ascending chapter order, if the previous slot's winning group offers an
-    un-hidden unit within `min(topMargin, activeMargin)` points of the slot's
-    highest-scoring unit, it stays active to prevent group ping-ponging.
-  - Multiple `dedupKey:`, `dedupUnit:`, or `dedupSticky:` rules evaluate in
+  - **`dedupSticky:`** (`dedupSticky:` or `dedupSticky(dwell = N):`, default
+    `dwell = 2`) specifies a non-negative score margin; walking slots in
+    ascending `(volume, chapter)` order, if the active group offers an un-hidden
+    unit within `min(topMargin, activeMargin)` points of the slot's
+    highest-scoring unit, it stays active. Switching away from an existing
+    non-generic active group (excluding `"Unknown"`, `"Anonymous"`, `"No Group"`,
+    `"None"`, `"N/A"`) requires `dwell` consecutive gap/defeat slots, so 1-slot
+    gaps or spikes cannot hijack the active group.
+  - **`unitScore:`** evaluates in Pass 2 per `(slot, dedupUnit)` cluster with
+    both `unit` and `slot` views visible (`u.score` accesses Pass-1 scores). When
+    absent, a unit's score defaults to `min(score)` across its parts.
+  - Multiple `dedupKey:`, `dedupUnit:`, `dedupSticky:`, or `unitScore:` rules
+    evaluate in declaration order: the **last** active rule (whose `when` gates
+    hold and no
     declaration order: the **last** active rule (whose `when` gates hold and no
     `allow` suppresses it) wins, so `when` blocks can override defaults or
     return `null` to disable merging/clustering/stickiness for specific items.
@@ -220,6 +235,9 @@ semantics; **`NaN` and `null` are falsy**; numbers: non-zero truthy.
 | `hasGroup(haystack, group, …)` | String or List<String>, 1+ strings-or-lists | Boolean | Deterministic group-name identity (no fuzzy matching): haystack split on collaboration separators (`&`, `/`, `,`, `+`, `×`, `\|`, `;`); each part and needle canonicalized (normalize → drop apostrophes → tokenize → strip trailing generic scan suffixes while >1 token → join → strip attached suffix if a non-empty prefix remains, e.g. `flamescans`→`flame`, `s2scans`→`s2`, `s2manga` stays). Literal needles precompute a canonical set at compile time (O(1) membership); list needles flatten too; list haystack matches if any element matches. |
 | `hasCompact(haystack, needle, …)` | String or List<String>, 1+ strings-or-lists | Boolean | Punctuation/whitespace-collapsed substring match (e.g. `Yen-Press!` matches `'yenpress'`, `Long-Strip` matches `'longstrip'`). List needles flatten; list haystack matches if any element matches. |
 | `matches(value, '/re/flags')` | String, String | Boolean | Regex `containsMatchIn`. Pattern precompiled at parse time. |
+| `extract(value, '/re/flags')` | String, String | String? | Returns capture group 1 (or group 0 if no capturing group) of the first match, or `null` if unmatched/null. Pattern precompiled at parse time. |
+| `extractNum(value, '/re/flags')` | String, String | Number? | Runs `extract` and parses finite number via `toNum` (e.g. `extractNum('Part 03', '/part\\s*(\\d+)/i')` → `3`). |
+| `toNum(x)` | Any? | Number? | Parses trimmed string to finite `Double`, passes finite numbers through, returns `null` for `null`/`NaN`/`±Inf`/unparseable strings. |
 | `norm(x)` | String? | String | Normalization (below). |
 | `len(x)` | String, List, or Number? | Number | String character count, list size, or 0 for `null`/missing. |
 | `empty(x)` | Any? | Boolean | `true` for `null`, blank strings (`trim().isEmpty()`), empty lists, or `NaN`. |
@@ -238,6 +256,30 @@ semantics; **`NaN` and `null` are falsy**; numbers: non-zero truthy.
 | `softplus(x)` | Number | Number | Overflow-safe `max(x,0) + ln(1+e^-abs(x))`. |
 | `between(x, lo, hi)` | 3 numbers | Boolean | Inclusive range check; false if any arg is null/NaN or `lo > hi`. |
 | `coalesce(a, b, …)` | 1+ any | first non-null non-NaN | Lazy: later args not evaluated if earlier is non-null. |
+
+### 5.1 Views and lambda aggregates
+
+Rules can inspect collections of uploads using `view` expressions and lambda
+aggregates (`u -> <expr>`):
+
+- **Pass-1 views** (`hide:`, `keep:`, `score:`, `tier`, `veto`, `dedup:`, `dedupKey:`, `dedupUnit:`, `dedupSticky:`, `label`, `let`, `when`, `allow`; forbidden in `candidate:`):
+  - `series` — all candidate-eligible uploads in the series
+  - `bucket` — uploads in the current item's `(volumeScope, floor(number))` bucket
+  - `sameNumber` — uploads sharing the current item's exact chapter number
+  - `sameGroup` — uploads from the current item's normalized group across the series
+  - `sameBucketGroup` — uploads from the current item's `(volumeScope, floor(number), group)` bucket
+  - `bucketAt(n)` — uploads in the current volume scope at integer chapter `floor(n)` (e.g. `bucketAt(floor(number) - 1)`)
+  - `window(keyExpr)` — dynamic partition of `series` keyed by `keyExpr` evaluated on each upload (O(N) partitioned once per rule)
+- **Pass-2 views** (only allowed inside `unitScore:`):
+  - `unit` — all uploads belonging to the candidate `(slot, dedupUnit)` cluster
+  - `slot` — all un-hidden uploads competing in the current `dedupKey:` slot
+  - Inside `unitScore:`, lambda items also expose `u.score` (their Pass-1 score).
+- **Aggregates:**
+  - `count(view)` / `count(view, u -> bool)`
+  - `any(view, u -> bool)` / `all(view, u -> bool)`
+  - `sum(view, u -> num)` / `avg(view, u -> num)` / `median(view, u -> num)` / `minOf(view, u -> num)` / `maxOf(view, u -> num)`
+  - `distinctCount(view, u -> val)`
+- Lambda parameters (`u -> u.pages`) are lexically scoped, statically type-checked against host variables, and may nest (`any(series, a -> ...)`). Parameterless aggregates over `series`/`bucket`/`sameNumber`/`sameGroup`/`sameBucketGroup` are automatically memoized per series/bucket/group.
 
 **Finite-result guarantee:** all math builtins (`exp`, `ln`, `sigmoid`,
 `sqrt`, `pow`, `tanh`, `log1p`, `log10`, `softplus`) return `null` instead of
@@ -299,7 +341,7 @@ declared below — otherwise compile fails with
 | `preferredScanlators` | n/a | *Preferred scanlators* list (defaults to official publishers) |
 | `genres`, `status` | series scoring constants | typed `List<String>` (`genres` + sorted tags) and `"ongoing"`/`"completed"`/`"hiatus"`/`"cancelled"` (or `null`) |
 | `type`, `year`, `originalLanguage`, `seriesSlug` | series scoring constants | from series metadata (`"Manga"`/`"Manhwa"`/`"Manhua"`/`"OEL"`/`"One Shot"`, `year`, `"ja"`/`"ko"`/`"zh"`/`"en"`, slug; `null` when absent) |
-| Bucket facts (`isDecimal`, `parts`, `bucketParts`, `fullExists`, `fullSameGroup`, `fullExistsAnyVolume`, `fullPages`, `fullSameGroupPages`, `decimalPagesSum`, `bucketDecimalPagesSum`, `isCleanBody`, `sameNumberCount`, `sameNumberGroups`, `hasPrevChapter`, `hasNextChapter`) | yes | yes (collision-aware volume scoping + per-group bucketing) |
+| Bucket facts (`isDecimal`, `parts`, `bucketParts`, `fullExists`, `fullSameGroup`, `fullExistsAnyVolume`, `fullPages`, `fullSameGroupPages`, `sameGroupIntegerPages`, `decimalPagesSum`, `bucketDecimalPagesSum`, `isCleanBody`, `isBucketCleanBody`, `hasVolumeCollision`, `sameNumberCount`, `sameNumberGroups`, `hasPrevChapter`, `hasNextChapter`) | yes | yes (collision-aware volume scoping + per-group bucketing) |
 | Series baselines (`seriesChapterCount`, `seriesMedianPages`, `seriesMedianWidth`, `seriesMedianMbPerPage`, `groupChapters`) | yes (`seriesMedianWidth`/`seriesMedianMbPerPage` populated when `width`/`size` exist) | `seriesChapterCount`, `seriesMedianPages`, `groupChapters` populated (`seriesMedianWidth`, `seriesMedianMbPerPage` `null`) |
 
 **Porting notes:**

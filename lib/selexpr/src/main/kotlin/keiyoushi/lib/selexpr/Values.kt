@@ -166,6 +166,19 @@ internal object Values {
             val pattern = arguments.getOrNull(1) as? String ?: return false
             compileRegex(pattern).containsMatchIn(value)
         }
+        "extract" -> {
+            val value = arguments.getOrNull(0) as? String ?: return null
+            val pattern = arguments.getOrNull(1) as? String ?: return null
+            val match = compileRegex(pattern).find(value) ?: return null
+            match.groups.drop(1).firstOrNull { it != null }?.value ?: match.value
+        }
+        "extractNum" -> {
+            val value = arguments.getOrNull(0) as? String ?: return null
+            val pattern = arguments.getOrNull(1) as? String ?: return null
+            val match = compileRegex(pattern).find(value) ?: return null
+            val captured = match.groups.drop(1).firstOrNull { it != null }?.value ?: match.value
+            captured.trim().toDoubleOrNull()?.let(::finite)
+        }
         "len" -> when (val value = arguments.getOrNull(0)) {
             is String -> value.length.toDouble()
             is List<*> -> value.size.toDouble()
@@ -291,6 +304,11 @@ internal object Values {
         "softplus" -> arguments.getOrNull(0)?.let {
             val number = asNumber(it)
             if (number.isNaN()) null else finite(maxOf(number, 0.0) + ln1p(exp(-abs(number))))
+        }
+        "toNum" -> when (val value = arguments.getOrNull(0)) {
+            is Number -> finite(asNumber(value))
+            is String -> value.trim().toDoubleOrNull()?.let(::finite)
+            else -> null
         }
         else -> throw SelExprException("Unknown function '$name'")
     }

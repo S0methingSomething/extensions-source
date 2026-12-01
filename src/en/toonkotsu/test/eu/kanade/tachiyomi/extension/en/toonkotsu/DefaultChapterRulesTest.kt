@@ -558,4 +558,28 @@ class DefaultChapterRulesTest {
         assertEquals("Group A", rules.explain(frame).dedupUnit)
         assertEquals(100.0, rules.explain(frame).dedupSticky)
     }
+
+    @Test
+    fun `toonkotsu schema supports new bucket facts views unitScore and when else chains`() {
+        val rules = SelExpr.compile(
+            """
+            when type == 'Manhwa' {
+                score('type'): 100
+            } else {
+                score('type'): 10
+            }
+            dedup: not isVolume
+            dedupKey: floor(number)
+            dedupUnit: isDecimal ? group : null
+            dedupSticky(dwell = 3): 150
+            score('facts'): (isBucketCleanBody ? 20 : 0) + (hasVolumeCollision ? 5 : 0) + (sameGroupIntegerPages ?? 0) + count(sameGroup, u -> not u.partial)
+            unitScore: minOf(unit, u -> u.score) + (extractNum(chapter, '/part\\s*(\\d+)/i') ?? 0)
+            """.trimIndent(),
+            CHAPTER_RULE_VARIABLES,
+        )
+
+        assertTrue(rules.usesViews)
+        assertTrue(rules.hasUnitScoreRules)
+        assertTrue(rules.policyDependsOn("hasVolumeCollision"))
+    }
 }

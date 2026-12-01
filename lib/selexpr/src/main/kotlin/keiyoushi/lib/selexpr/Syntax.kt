@@ -1,16 +1,23 @@
 package keiyoushi.lib.selexpr
 
+import kotlin.math.floor
+
 internal object Syntax {
     private const val MAX_EXPRESSION_DEPTH = 256
+    private const val BLANK_NAME_MESSAGE = "Rule name must not be blank"
+    private const val KW_DEDUP_KEY = "dedupKey"
+    private const val KW_WHEN = "when"
+    private const val KW_ELSE = "else"
+    private const val AGG_COUNT = "count"
 
-    private enum class TokenType {
+    internal enum class TokenType {
         NUMBER,
         STRING,
         IDENTIFIER,
         OPERATOR,
     }
 
-    private class Token(
+    internal class Token(
         val type: TokenType,
         val text: String,
         val number: Double = 0.0,
@@ -31,14 +38,13 @@ internal object Syntax {
         private val pendingDedupKeys = mutableListOf<PendingHide>()
         private val pendingDedupUnits = mutableListOf<PendingHide>()
         private val pendingDedupStickies = mutableListOf<PendingHide>()
+        private val pendingUnitScores = mutableListOf<PendingHide>()
         private val pendingCandidates = mutableListOf<PendingCandidate>()
         private val pendingLabels = mutableListOf<PendingLabel>()
         private val allowEntries = mutableListOf<PendingAllow>()
 
         fun compile(source: String): Program {
-            splitStatements(stripComments(source), 1).forEach { (lineNumber, statement) ->
-                processStatement(lineNumber, statement, emptyList())
-            }
+            processStatements(splitStatements(stripComments(source), 1), emptyList())
             if (allowEntries.isNotEmpty()) {
                 val knownNames = buildSet {
                     pendingScores.forEach { it.name?.let(::add) }
@@ -48,6 +54,7 @@ internal object Syntax {
                     pendingDedupKeys.forEach { it.name?.let(::add) }
                     pendingDedupUnits.forEach { it.name?.let(::add) }
                     pendingDedupStickies.forEach { it.name?.let(::add) }
+                    pendingUnitScores.forEach { it.name?.let(::add) }
                     pendingCandidates.forEach { it.name?.let(::add) }
                     pendingLabels.forEach { add(it.label) }
                 }
@@ -75,6 +82,7 @@ internal object Syntax {
             val dedupKeyRules = pendingDedupKeys.map(::toGatedRule)
             val dedupUnitRules = pendingDedupUnits.map(::toGatedRule)
             val dedupStickyRules = pendingDedupStickies.map(::toGatedRule)
+            val unitScoreRules = pendingUnitScores.map(::toGatedRule)
             val candidateRules = pendingCandidates.map {
                 CandidateRule(gatedBoolean(it.name, it.gates, it.expression), it.name, it.description, it.expression)
             }
@@ -89,6 +97,7 @@ internal object Syntax {
                 dedupKeyRules,
                 dedupUnitRules,
                 dedupStickyRules,
+                unitScoreRules,
                 candidateRules,
                 bindings,
             ).any { it.isNotEmpty() }
@@ -100,7 +109,7 @@ internal object Syntax {
                 hideRules.forEach { addAll(it.expression.hostVariables) }
                 keepRules.forEach { addAll(it.expression.hostVariables) }
                 dedupRules.forEach { addAll(it.expression.hostVariables) }
-                (dedupKeyRules + dedupUnitRules + dedupStickyRules).forEach {
+                (dedupKeyRules + dedupUnitRules + dedupStickyRules + unitScoreRules).forEach {
                     it.gate?.let { gate -> addAll(gate.hostVariables) }
                     addAll(it.expression.hostVariables)
                 }
@@ -116,7 +125,14 @@ internal object Syntax {
                 candidateRules = candidateRules,
                 labelRules = labelRules,
                 variables = variables,
-                directives = PolicyDirectives(keepRules, dedupRules, dedupKeyRules, dedupUnitRules, dedupStickyRules),
+                directives = PolicyDirectives(
+                    keepRules = keepRules,
+                    dedupRules = dedupRules,
+                    dedupKeyRules = dedupKeyRules,
+                    dedupUnitRules = dedupUnitRules,
+                    dedupStickyRules = dedupStickyRules,
+                    unitScoreRules = unitScoreRules,
+                ),
             )
         }
 
@@ -124,7 +140,7 @@ internal object Syntax {
             val allow = anyAllow(pending.name)
             val gateParts = if (allow == null) pending.gates else pending.gates + factory.unary("!", allow)
             val gate = if (gateParts.isEmpty()) null else gateParts.reduce { l, r -> factory.binary("and", l, r) }
-            return DedupKeyRule(gate, pending.expression, pending.name, pending.description, pending.expression)
+            return DedupKeyRule(gate, pending.expression, pending.name, pending.description, pending.expression, pending.dwell)
         }
 
         /** allow '<id>' conditions that suppress a named rule, when-gated at registration. */
@@ -151,48 +167,109 @@ internal object Syntax {
             return final
         }
 
-        private fun processStatement(lineNumber: Int, text: String, whenGates: List<ExprNode>) {
-            val trimmed = text.trimStart()
-            if (looksLikeWhenBlock(trimmed) && parseWhenBlock(lineNumber, text, whenGates)) return
-            parseRule(lineNumber, text, whenGates)
+        private fun processStatements(statements: List<Pair<Int, String>>, whenGates: List<ExprNode>) {
+            var priorMiss: ExprNode? = null
+            for ((lineNumber, statement) in statements) {
+                val trimmed = statement.trimStart()
+                priorMiss = when {
+                    startsWithKeyword(trimmed, KW_WHEN) -> {
+                        val (handled, nextMiss) = parseWhenChain(lineNumber, statement, whenGates, null)
+                        if (!handled) {
+                            parseRule(lineNumber, statement, whenGates)
+                            null
+                        } else {
+                            nextMiss
+                        }
+                    }
+                    startsWithKeyword(trimmed, KW_ELSE) -> {
+                        if (priorMiss == null) {
+                            throw SelExprException(at(lineNumber, "'else' without a preceding 'when' block"))
+                        }
+                        parseWhenChain(lineNumber, statement, whenGates, priorMiss).second
+                    }
+                    else -> {
+                        parseRule(lineNumber, statement, whenGates)
+                        null
+                    }
+                }
+            }
         }
 
-        /** `when` opens a block unless it is merely an identifier starting a bare rule. */
-        private fun looksLikeWhenBlock(trimmed: String): Boolean {
-            if (!trimmed.startsWith("when")) return false
-            val next = trimmed.getOrNull(4) ?: return false
+        private fun startsWithKeyword(trimmed: String, word: String): Boolean {
+            if (!trimmed.startsWith(word)) return false
+            val next = trimmed.getOrNull(word.length) ?: return false
             return !next.isLetterOrDigit() && next != '_'
         }
 
         /**
-         * Parses `when <booleanExpr> { <rules> }`. The condition gates every rule
-         * declared inside (nested whens AND their conditions together). Returns
-         * false when no top-level brace pair exists, leaving the text to the
-         * ordinary rule parser.
+         * Parses `when <booleanExpr> { <rules> }` with optional `else when` and
+         * `else` branches. Returns `(handled, remainingMissGate)`.
          */
-        private fun parseWhenBlock(lineNumber: Int, text: String, whenGates: List<ExprNode>): Boolean {
-            val (open, close) = findWhenBody(text) ?: return false
-            val header = text.substring(0, open)
-            val tokens = Lexer(header, lineNumber).lex()
-            if (tokens.isEmpty() || tokens.first().type != TokenType.IDENTIFIER || tokens.first().text != "when") {
-                return false
+        private fun parseWhenChain(
+            lineNumber: Int,
+            text: String,
+            whenGates: List<ExprNode>,
+            initialMiss: ExprNode?,
+        ): Pair<Boolean, ExprNode?> {
+            var offset = 0
+            var line = lineNumber
+            var missGate = initialMiss
+            var hasElse = false
+            while (offset < text.length) {
+                val slice = text.substring(offset)
+                val ws = slice.length - slice.trimStart().length
+                line += slice.substring(0, ws).count { it == '\n' }
+                offset += ws
+                if (offset >= text.length) break
+                if (hasElse) throw SelExprException(at(line, "Unexpected tokens after the 'else' block"))
+                var chunk = text.substring(offset)
+                val branchIsElse = missGate != null
+                if (branchIsElse) {
+                    if (!startsWithKeyword(chunk, KW_ELSE)) {
+                        throw SelExprException(at(line, "Unexpected tokens after the 'when' block"))
+                    }
+                    offset += KW_ELSE.length
+                    val afterElse = text.substring(offset)
+                    val elseWs = afterElse.length - afterElse.trimStart().length
+                    line += afterElse.substring(0, elseWs).count { it == '\n' }
+                    offset += elseWs
+                    chunk = text.substring(offset)
+                }
+                val bodyBounds = findWhenBody(chunk) ?: if (!branchIsElse && offset == ws) {
+                    return false to null
+                } else {
+                    throw SelExprException(at(line, "Expected '{' for block"))
+                }
+                val (open, close) = bodyBounds
+                val header = chunk.substring(0, open)
+                val branchGate: ExprNode
+                if (!branchIsElse || startsWithKeyword(header, KW_WHEN)) {
+                    val tokens = Lexer(header, line).lex()
+                    val first = tokens.firstOrNull()
+                    if (first?.type != TokenType.IDENTIFIER || first.text != KW_WHEN) {
+                        throw SelExprException(at(line, "Expected 'when <condition>'"))
+                    }
+                    val parser = Parser(factory, tokens, 1, line, bindingNodes, bindingTypes, effectiveKnownVariables, effectiveKnownVariableTypes)
+                    val condition = parser.parseExpression()
+                    parser.expectEnd()
+                    requireBoolean(condition, line)
+                    rejectUnavailableBucketVariables(condition, line)
+                    rejectClusterViews(condition, line)
+                    branchGate = if (missGate == null) condition else factory.binary("and", missGate, condition)
+                    val negated = factory.unary("!", condition)
+                    missGate = if (missGate == null) negated else factory.binary("and", missGate, negated)
+                } else {
+                    if (header.isNotBlank()) throw SelExprException(at(line, "Expected '{' after 'else'"))
+                    branchGate = requireNotNull(missGate)
+                    missGate = null
+                    hasElse = true
+                }
+                val bodyLine = line + chunk.substring(0, open + 1).count { it == '\n' }
+                processStatements(splitStatements(chunk.substring(open + 1, close), bodyLine), whenGates + branchGate)
+                line += chunk.substring(0, close + 1).count { it == '\n' }
+                offset += close + 1
             }
-            val parser = Parser(factory, tokens, 1, lineNumber, bindingNodes, bindingTypes, effectiveKnownVariables, effectiveKnownVariableTypes)
-            val condition = parser.parseExpression()
-            parser.expectEnd()
-            requireBoolean(condition, lineNumber)
-            rejectUnavailableBucketVariables(condition, lineNumber)
-            val remainder = text.substring(close + 1)
-            if (remainder.isNotBlank()) {
-                throw SelExprException(at(lineNumber, "Unexpected tokens after the 'when' block"))
-            }
-            val gates = whenGates + condition
-            // Inner statements keep their absolute source line numbers.
-            val bodyStartLine = lineNumber + text.substring(0, open + 1).count { it == '\n' }
-            splitStatements(text.substring(open + 1, close), bodyStartLine).forEach { (line, statement) ->
-                processStatement(line, statement, gates)
-            }
-            return true
+            return true to if (hasElse) null else missGate
         }
 
         private fun parseRule(lineNumber: Int, text: String, whenGates: List<ExprNode>) {
@@ -215,6 +292,7 @@ internal object Syntax {
                     val rule = parseColonRule(tokens, lineNumber)
                     requireBoolean(rule.expression, lineNumber)
                     rejectUnavailableBucketVariables(rule.expression, lineNumber)
+                    rejectClusterViews(rule.expression, lineNumber)
                     val target = when (keyword) {
                         "hide" -> pendingHides
                         "keep" -> pendingKeeps
@@ -230,14 +308,22 @@ internal object Syntax {
                         )
                     }
                     rejectUnavailableBucketVariables(rule.expression, lineNumber)
+                    rejectClusterViews(rule.expression, lineNumber)
                     val target = if (keyword == KW_DEDUP_KEY) pendingDedupKeys else pendingDedupUnits
                     target += PendingHide(rule.expression, rule.id, rule.description, whenGates)
                 }
                 "dedupSticky" -> {
+                    val rule = parseColonRule(tokens, lineNumber, allowDwell = true)
+                    requireNumeric(rule.expression, lineNumber)
+                    rejectUnavailableBucketVariables(rule.expression, lineNumber)
+                    rejectClusterViews(rule.expression, lineNumber)
+                    pendingDedupStickies += PendingHide(rule.expression, rule.id, rule.description, whenGates, rule.dwell)
+                }
+                "unitScore" -> {
                     val rule = parseColonRule(tokens, lineNumber)
                     requireNumeric(rule.expression, lineNumber)
                     rejectUnavailableBucketVariables(rule.expression, lineNumber)
-                    pendingDedupStickies += PendingHide(rule.expression, rule.id, rule.description, whenGates)
+                    pendingUnitScores += PendingHide(rule.expression, rule.id, rule.description, whenGates)
                 }
                 "candidate" -> {
                     val rule = parseColonRule(tokens, lineNumber)
@@ -251,12 +337,16 @@ internal object Syntax {
                             at(lineNumber, "candidate rules cannot depend on bucket-derived variable '$bucketDependency'"),
                         )
                     }
+                    if (rule.expression.nodeMeta().usesViews) {
+                        throw SelExprException(at(lineNumber, "candidate rules cannot depend on views or aggregates"))
+                    }
                     pendingCandidates += PendingCandidate(rule.expression, rule.id, rule.description, whenGates)
                 }
                 "score" -> {
                     val rule = parseColonRule(tokens, lineNumber)
                     requireNumeric(rule.expression, lineNumber)
                     rejectUnavailableBucketVariables(rule.expression, lineNumber)
+                    rejectClusterViews(rule.expression, lineNumber)
                     pendingScores += PendingScore(rule.expression, null, ScoreRuleKind.EXACT, rule.id, rule.description, whenGates)
                 }
                 "tier", "veto" -> parseTierOrVeto(keyword, tokens, lineNumber, whenGates)
@@ -272,6 +362,7 @@ internal object Syntax {
                 parser.expectEnd()
                 requireBoolean(expression, lineNumber)
                 rejectUnavailableBucketVariables(expression, lineNumber)
+                rejectClusterViews(expression, lineNumber)
                 pendingScores += PendingScore(expression, weighted.weight, ScoreRuleKind.FIXED, weighted.name, null, whenGates)
                 return
             }
@@ -284,30 +375,68 @@ internal object Syntax {
             }
             requireBoolean(expression, lineNumber)
             rejectUnavailableBucketVariables(expression, lineNumber)
+            rejectClusterViews(expression, lineNumber)
             pendingScores += PendingScore(expression, 1.0, ScoreRuleKind.FIXED, null, null, whenGates)
         }
 
-        private class ColonRule(val id: String?, val description: String?, val expression: ExprNode)
+        private class ColonRule(val id: String?, val description: String?, val expression: ExprNode, val dwell: Int? = null)
 
-        private fun parseColonRule(tokens: List<Token>, lineNumber: Int): ColonRule {
+        private fun parseColonRule(tokens: List<Token>, lineNumber: Int, allowDwell: Boolean = false): ColonRule {
             var index = 1
             var id: String? = null
             var description: String? = null
+            var dwell: Int? = null
             var colonConsumed = false
             val open = tokens.getOrNull(index)
             if (open?.type == TokenType.OPERATOR && open.text == "(") {
-                // Metadata call form: score('id'): / hide('id') "why": ...
-                val idToken = tokens.getOrNull(index + 1)
-                if (idToken?.type != TokenType.STRING) {
-                    throw SelExprException(at(lineNumber, "Expected a quoted rule id after '('"))
+                index++
+                while (true) {
+                    val arg = tokens.getOrNull(index) ?: throw SelExprException(at(lineNumber, "Expected ')'"))
+                    when {
+                        arg.type == TokenType.STRING -> {
+                            if (id != null) throw SelExprException(at(lineNumber, "Duplicate rule id in rule header"))
+                            if (arg.text.isBlank()) throw SelExprException(at(lineNumber, BLANK_NAME_MESSAGE))
+                            id = arg.text
+                            index++
+                        }
+                        arg.type == TokenType.IDENTIFIER && arg.text == "dwell" -> {
+                            if (!allowDwell) throw SelExprException(at(lineNumber, "'dwell' is only supported on 'dedupSticky'"))
+                            if (dwell != null) throw SelExprException(at(lineNumber, "Duplicate 'dwell' parameter"))
+                            val eq = tokens.getOrNull(index + 1)
+                            if (eq?.type != TokenType.OPERATOR || eq.text != "=") {
+                                throw SelExprException(at(lineNumber, "Expected '=' after 'dwell'"))
+                            }
+                            val numToken = tokens.getOrNull(index + 2)
+                            val intVal = if (numToken?.type == TokenType.NUMBER) numToken.number else Double.NaN
+                            if (!intVal.isFinite() || intVal < 1.0 || intVal != floor(intVal) || intVal > Int.MAX_VALUE) {
+                                throw SelExprException(at(lineNumber, "'dwell' must be a positive integer >= 1"))
+                            }
+                            dwell = intVal.toInt()
+                            index += 3
+                        }
+                        else -> {
+                            val msg = if (allowDwell) {
+                                "Expected a quoted rule id or 'dwell = N' inside '('"
+                            } else {
+                                "Expected a quoted rule id after '('"
+                            }
+                            throw SelExprException(at(lineNumber, msg))
+                        }
+                    }
+                    val sep = tokens.getOrNull(index)
+                    if (sep?.type == TokenType.OPERATOR && sep.text == ")") {
+                        index++
+                        break
+                    }
+                    if (!allowDwell) {
+                        val ruleId = id.orEmpty()
+                        throw SelExprException(at(lineNumber, "Expected ')' after the rule id '$ruleId'"))
+                    }
+                    if (sep?.type != TokenType.OPERATOR || sep.text != ",") {
+                        throw SelExprException(at(lineNumber, "Expected ')' or ',' in rule header"))
+                    }
+                    index++
                 }
-                if (idToken.text.isBlank()) throw SelExprException(at(lineNumber, BLANK_NAME_MESSAGE))
-                id = idToken.text
-                val close = tokens.getOrNull(index + 2)
-                if (close?.type != TokenType.OPERATOR || close.text != ")") {
-                    throw SelExprException(at(lineNumber, "Expected ')' after the rule id '${idToken.text}'"))
-                }
-                index += 3
                 val descToken = tokens.getOrNull(index)
                 if (descToken?.type == TokenType.STRING) {
                     description = descToken.text
@@ -327,7 +456,7 @@ internal object Syntax {
             if (!colonConsumed) parser.expectOperator(":")
             val expression = parser.parseExpression()
             parser.expectEnd()
-            return ColonRule(id, description, expression)
+            return ColonRule(id, description, expression, dwell)
         }
 
         private fun parseAllow(tokens: List<Token>, lineNumber: Int, whenGates: List<ExprNode>) {
@@ -347,6 +476,7 @@ internal object Syntax {
             parser.expectEnd()
             requireBoolean(expression, lineNumber)
             rejectUnavailableBucketVariables(expression, lineNumber)
+            rejectClusterViews(expression, lineNumber)
             allowEntries += PendingAllow(nameToken.text, foldGates(expression, whenGates), lineNumber)
         }
 
@@ -395,6 +525,7 @@ internal object Syntax {
             parser.expectEnd()
             requireBoolean(expression, lineNumber)
             rejectUnavailableBucketVariables(expression, lineNumber)
+            rejectClusterViews(expression, lineNumber)
             pendingLabels += PendingLabel(name, expression, whenGates)
         }
 
@@ -478,75 +609,11 @@ internal object Syntax {
             val expression = parser.parseExpression()
             parser.expectEnd()
             requireBoolean(expression, lineNumber)
+            rejectUnavailableBucketVariables(expression, lineNumber)
+            rejectClusterViews(expression, lineNumber)
             val weight = if (name == "veto" && amount > 0.0) -amount else amount
             val kind = if (name == "veto") ScoreRuleKind.VETO else ScoreRuleKind.TIER
             pendingScores += PendingScore(expression, weight, kind, ruleId, description, whenGates)
-        }
-
-        /** Parses an optional `-` sign followed by a finite number; returns the value and the next token index. */
-        private fun parseWeightNumber(name: String, tokens: List<Token>, index: Int, lineNumber: Int): Pair<Double, Int> {
-            var cursor = index
-            var sign = 1.0
-            if (tokens.getOrNull(cursor)?.let { it.type == TokenType.OPERATOR && it.text == "-" } == true) {
-                sign = -1.0
-                cursor++
-            }
-            val number = tokens.getOrNull(cursor)
-            if (number?.type != TokenType.NUMBER || !number.number.isFinite()) {
-                throw SelExprException(at(lineNumber, "'$name' needs a finite number"))
-            }
-            return sign * number.number to cursor + 1
-        }
-
-        private fun parseWeightedPrefix(tokens: List<Token>, lineNumber: Int): WeightedPrefix? {
-            val first = tokens[0]
-            return when {
-                first.type == TokenType.NUMBER -> weightedPrefix(first.number, tokens, 1, lineNumber)
-                first.type == TokenType.OPERATOR && first.text == "-" -> {
-                    val number = tokens.getOrNull(1)?.takeIf { it.type == TokenType.NUMBER }
-                    if (number == null) {
-                        null
-                    } else {
-                        weightedPrefix(-number.number, tokens, 2, lineNumber)
-                    }
-                }
-                else -> null
-            }
-        }
-
-        // `12: expr` / `12 'Name': expr` with the weight already consumed.
-        private fun weightedPrefix(weight: Double, tokens: List<Token>, cursor: Int, lineNumber: Int): WeightedPrefix? {
-            val next = tokens.getOrNull(cursor)
-            val named = next?.type == TokenType.STRING && tokens.getOrNull(cursor + 1)?.text == ":"
-            if (!named && next?.text != ":") return null
-            val name = if (named) {
-                val nameToken = requireNotNull(next)
-                if (nameToken.text.isBlank()) throw SelExprException(at(lineNumber, BLANK_NAME_MESSAGE))
-                nameToken.text
-            } else {
-                null
-            }
-            return WeightedPrefix(weight, cursor + if (named) 2 else 1, name)
-        }
-
-        private fun requireBoolean(expression: ExprNode, lineNumber: Int) {
-            when (expression.type) {
-                ValueType.NUMBER -> throw SelExprException(at(lineNumber, "Expected a Boolean expression, but found a numeric expression; use 'score:' for numeric values"))
-                ValueType.STRING, ValueType.LIST, ValueType.NULL -> {
-                    throw SelExprException(at(lineNumber, "Expected a Boolean expression"))
-                }
-                ValueType.BOOLEAN, ValueType.UNKNOWN -> Unit
-            }
-        }
-
-        private fun requireNumeric(expression: ExprNode, lineNumber: Int) {
-            when (expression.type) {
-                ValueType.BOOLEAN -> throw SelExprException(at(lineNumber, "Expected a numeric expression, but found a Boolean expression"))
-                ValueType.STRING, ValueType.LIST, ValueType.NULL -> {
-                    throw SelExprException(at(lineNumber, "Expected a numeric expression"))
-                }
-                ValueType.NUMBER, ValueType.UNKNOWN -> Unit
-            }
         }
 
         private fun rejectUnavailableBucketVariables(expression: ExprNode, lineNumber: Int) {
@@ -559,45 +626,125 @@ internal object Syntax {
             }
         }
 
-        private fun at(lineNumber: Int, message: String): String = "line $lineNumber: $message"
-
-        private data class WeightedPrefix(val weight: Double, val nextIndex: Int, val name: String? = null)
-
-        private class PendingScore(
-            val expression: ExprNode,
-            val weight: Double?,
-            val kind: ScoreRuleKind,
-            val name: String?,
-            val description: String?,
-            val gates: List<ExprNode>,
-        )
-
-        private class PendingHide(
-            val expression: ExprNode,
-            val name: String?,
-            val description: String?,
-            val gates: List<ExprNode>,
-        )
-
-        private class PendingCandidate(
-            val expression: ExprNode,
-            val name: String?,
-            val description: String?,
-            val gates: List<ExprNode>,
-        )
-
-        private class PendingLabel(
-            val label: String,
-            val expression: ExprNode,
-            val gates: List<ExprNode>,
-        )
-
-        private class PendingAllow(
-            val target: String,
-            val condition: ExprNode,
-            val lineNumber: Int,
-        )
+        private fun rejectClusterViews(expression: ExprNode, lineNumber: Int) {
+            if (expression.nodeMeta().usesClusterViews) {
+                throw SelExprException(at(lineNumber, "'unit', 'slot', and 'u.score' are only available inside 'unitScore:' rules"))
+            }
+        }
     }
+
+    internal fun at(lineNumber: Int, message: String): String = "line $lineNumber: $message"
+
+    /** Parses an optional `-` sign followed by a finite number; returns the value and the next token index. */
+    internal fun parseWeightNumber(name: String, tokens: List<Token>, index: Int, lineNumber: Int): Pair<Double, Int> {
+        var cursor = index
+        var sign = 1.0
+        if (tokens.getOrNull(cursor)?.let { it.type == TokenType.OPERATOR && it.text == "-" } == true) {
+            sign = -1.0
+            cursor++
+        }
+        val number = tokens.getOrNull(cursor)
+        if (number?.type != TokenType.NUMBER || !number.number.isFinite()) {
+            throw SelExprException(at(lineNumber, "'$name' needs a finite number"))
+        }
+        return sign * number.number to cursor + 1
+    }
+
+    internal fun parseWeightedPrefix(tokens: List<Token>, lineNumber: Int): WeightedPrefix? {
+        val first = tokens[0]
+        return when {
+            first.type == TokenType.NUMBER -> weightedPrefix(first.number, tokens, 1, lineNumber)
+            first.type == TokenType.OPERATOR && first.text == "-" -> {
+                val number = tokens.getOrNull(1)?.takeIf { it.type == TokenType.NUMBER }
+                if (number == null) {
+                    null
+                } else {
+                    weightedPrefix(-number.number, tokens, 2, lineNumber)
+                }
+            }
+            else -> null
+        }
+    }
+
+    // `12: expr` / `12 'Name': expr` with the weight already consumed.
+    internal fun weightedPrefix(weight: Double, tokens: List<Token>, cursor: Int, lineNumber: Int): WeightedPrefix? {
+        val next = tokens.getOrNull(cursor)
+        val named = next?.type == TokenType.STRING && tokens.getOrNull(cursor + 1)?.text == ":"
+        if (!named && next?.text != ":") return null
+        val name = if (named) {
+            val nameToken = requireNotNull(next)
+            if (nameToken.text.isBlank()) throw SelExprException(at(lineNumber, BLANK_NAME_MESSAGE))
+            nameToken.text
+        } else {
+            null
+        }
+        return WeightedPrefix(weight, cursor + if (named) 2 else 1, name)
+    }
+
+    internal fun requireBoolean(expression: ExprNode, lineNumber: Int) {
+        when (expression.type) {
+            ValueType.NUMBER -> throw SelExprException(at(lineNumber, "Expected a Boolean expression, but found a numeric expression; use 'score:' for numeric values"))
+            ValueType.STRING, ValueType.LIST, ValueType.NULL -> {
+                throw SelExprException(at(lineNumber, "Expected a Boolean expression"))
+            }
+            ValueType.BOOLEAN, ValueType.UNKNOWN -> Unit
+        }
+    }
+
+    internal fun requireNumeric(expression: ExprNode, lineNumber: Int) {
+        when (expression.type) {
+            ValueType.BOOLEAN -> throw SelExprException(at(lineNumber, "Expected a numeric expression, but found a Boolean expression"))
+            ValueType.STRING, ValueType.LIST, ValueType.NULL -> {
+                throw SelExprException(at(lineNumber, "Expected a numeric expression"))
+            }
+            ValueType.NUMBER, ValueType.UNKNOWN -> Unit
+        }
+    }
+
+    private class ColonRule(
+        val id: String?,
+        val description: String?,
+        val expression: ExprNode,
+        val dwell: Int? = null,
+    )
+
+    internal data class WeightedPrefix(val weight: Double, val nextIndex: Int, val name: String? = null)
+
+    private class PendingScore(
+        val expression: ExprNode,
+        val weight: Double?,
+        val kind: ScoreRuleKind,
+        val name: String?,
+        val description: String?,
+        val gates: List<ExprNode>,
+    )
+
+    private class PendingHide(
+        val expression: ExprNode,
+        val name: String?,
+        val description: String?,
+        val gates: List<ExprNode>,
+        val dwell: Int? = null,
+    )
+
+    private class PendingCandidate(
+        val expression: ExprNode,
+        val name: String?,
+        val description: String?,
+        val gates: List<ExprNode>,
+    )
+
+    private class PendingLabel(
+        val label: String,
+        val expression: ExprNode,
+        val gates: List<ExprNode>,
+    )
+
+    private class PendingAllow(
+        val target: String,
+        val condition: ExprNode,
+        val lineNumber: Int,
+    )
 
     /**
      * Splits comment-stripped source into statements. A statement ends at a
@@ -744,6 +891,7 @@ internal object Syntax {
         private val knownVariableTypes: Map<String, VariableType?>,
     ) {
         private var expressionDepth = 0
+        private val lambdaParams = mutableListOf<String>()
 
         fun parseExpression(): ExprNode = nested { parseTernary() }
 
@@ -874,11 +1022,68 @@ internal object Syntax {
 
         private fun parseIdentifier(): ExprNode {
             val token = next()!!
+            val lambdaDepth = lambdaParams.lastIndexOf(token.text)
             return when {
                 token.text == "true" -> factory.literal(true)
                 token.text == "false" -> factory.literal(false)
                 token.text == "null" -> factory.literal(null)
-                matchOperator("(") -> parseCall(token.text)
+                lambdaDepth >= 0 -> {
+                    expectOperator(".")
+                    val field = next()
+                    if (field?.type != TokenType.IDENTIFIER) {
+                        throw SelExprException("line $lineNumber: Expected field name after '${token.text}.'")
+                    }
+                    val fieldName = field.text
+                    val fieldType = when {
+                        fieldName == SCORE_PSEUDO_VAR -> ValueType.NUMBER
+                        fieldName in knownVariables -> knownVariableTypes[fieldName].toValueType()
+                        fieldName in BUCKET_DERIVED_VARIABLES -> {
+                            throw SelExprException("line $lineNumber: Unknown variable '$fieldName'")
+                        }
+                        else -> throw SelExprException("line $lineNumber: Unknown field '$fieldName' on '${token.text}'")
+                    }
+                    factory.lambdaField(token.text, lambdaDepth, fieldName, fieldType)
+                }
+                token.text == "bucketAt" -> {
+                    expectOperator("(")
+                    val arg = nested { parseExpression() }
+                    expectOperator(")")
+                    if (arg.type != ValueType.NUMBER && arg.type != ValueType.UNKNOWN) {
+                        throw SelExprException("line $lineNumber: bucketAt() requires a numeric chapter number")
+                    }
+                    factory.view(ViewKind.BUCKET_AT, arg)
+                }
+                token.text == "window" -> {
+                    expectOperator("(")
+                    val arg = nested { parseExpression() }
+                    expectOperator(")")
+                    val meta = arg.nodeMeta()
+                    if (meta.usesViews) {
+                        throw SelExprException("line $lineNumber: window() key expression cannot use views")
+                    }
+                    if (meta.lambdaMask != 0) {
+                        throw SelExprException("line $lineNumber: window() key expression cannot reference lambda parameters")
+                    }
+                    factory.view(ViewKind.WINDOW, arg)
+                }
+                token.text in ZERO_ARG_VIEWS -> {
+                    if (matchOperator("(")) {
+                        throw SelExprException("line $lineNumber: View '${token.text}' does not take arguments")
+                    }
+                    val kind = when (token.text) {
+                        "series" -> ViewKind.SERIES
+                        "bucket" -> ViewKind.BUCKET
+                        "sameNumber" -> ViewKind.SAME_NUMBER
+                        "sameGroup" -> ViewKind.SAME_GROUP
+                        "sameBucketGroup" -> ViewKind.SAME_BUCKET_GROUP
+                        "unit" -> ViewKind.UNIT
+                        else -> ViewKind.SLOT
+                    }
+                    factory.view(kind, null)
+                }
+                matchOperator("(") -> {
+                    if (token.text in AGGREGATE_NAMES) parseAggregate(token.text) else parseCall(token.text)
+                }
                 else -> reference(token)
             }
         }
@@ -906,10 +1111,10 @@ internal object Syntax {
                 }
             }
             validateCall(name, arguments.size)
-            if (name == MATCHES) {
+            if (name == MATCHES || name == EXTRACT || name == EXTRACT_NUM) {
                 val pattern = arguments.getOrNull(1)
                 if (pattern !is LiteralNode || pattern.value !is String) {
-                    throw SelExprException("line $lineNumber: $MATCHES() needs a quoted literal pattern")
+                    throw SelExprException("line $lineNumber: $name() needs a quoted literal pattern")
                 }
                 try {
                     compileRegex(pattern.value)
@@ -918,6 +1123,58 @@ internal object Syntax {
                 }
             }
             return factory.call(name, arguments)
+        }
+
+        private fun parseAggregate(name: String): ExprNode {
+            val view = nested { parseExpression() }
+            if (view !is ViewNode) {
+                throw SelExprException(
+                    "line $lineNumber: $name() first argument must be a view (series, bucket, sameNumber, sameGroup, sameBucketGroup, bucketAt, window, unit, slot)",
+                )
+            }
+            if (name == AGG_COUNT && matchOperator(")")) {
+                return factory.aggregate(name, view, null, 0, null, ValueType.NUMBER)
+            }
+            expectOperator(",")
+            val paramToken = next()
+            if (paramToken?.type != TokenType.IDENTIFIER) {
+                throw SelExprException("line $lineNumber: $name() needs a lambda parameter like 'u -> ...'")
+            }
+            val paramName = paramToken.text
+            if (paramName in BUILT_INS || paramName in knownVariables || paramName in bindings) {
+                throw SelExprException("line $lineNumber: Lambda parameter '$paramName' cannot shadow '$paramName'")
+            }
+            if (paramName in lambdaParams) {
+                throw SelExprException("line $lineNumber: Lambda parameter '$paramName' is already in scope")
+            }
+            expectOperator("->")
+            if (lambdaParams.size >= EvaluationFrame.MAX_LAMBDA_DEPTH) {
+                throw SelExprException("line $lineNumber: Lambda nesting depth exceeds ${EvaluationFrame.MAX_LAMBDA_DEPTH}")
+            }
+            val depth = lambdaParams.size
+            lambdaParams.add(paramName)
+            val body = try {
+                nested { parseExpression() }
+            } finally {
+                lambdaParams.removeAt(lambdaParams.lastIndex)
+            }
+            expectOperator(")")
+            val returnType = when (name) {
+                AGG_COUNT, "any", "all" -> {
+                    if (body.type != ValueType.BOOLEAN && body.type != ValueType.UNKNOWN) {
+                        throw SelExprException("line $lineNumber: $name() predicate must be Boolean")
+                    }
+                    if (name == AGG_COUNT) ValueType.NUMBER else ValueType.BOOLEAN
+                }
+                "distinctCount" -> ValueType.NUMBER
+                else -> {
+                    if (body.type != ValueType.NUMBER && body.type != ValueType.UNKNOWN) {
+                        throw SelExprException("line $lineNumber: $name() value expression must be numeric")
+                    }
+                    ValueType.NUMBER
+                }
+            }
+            return factory.aggregate(name, view, paramName, depth, body, returnType)
         }
 
         private fun parseArray(): ExprNode {
@@ -1025,10 +1282,10 @@ internal object Syntax {
                     else -> {
                         val two = if (index + 1 < text.length) text.substring(index, index + 2) else ""
                         val operator = when (two) {
-                            "==", "!=", "<=", ">=", "&&", "||", "??" -> two
+                            "==", "!=", "<=", ">=", "&&", "||", "??", "->" -> two
                             else -> character.toString()
                         }
-                        if (operator.length == 1 && operator[0] !in "()<>+-*/![],?:=") {
+                        if (operator.length == 1 && operator[0] !in "()<>+-*/![],?:=.") {
                             throw SelExprException("line $lineNumber: Unexpected character '$operator'")
                         }
                         tokens += Token(TokenType.OPERATOR, operator)
@@ -1129,6 +1386,9 @@ internal object Syntax {
         "bucketParts",
         "bucketDecimalPagesSum",
         "fullSameGroupPages",
+        "sameGroupIntegerPages",
+        "isBucketCleanBody",
+        "hasVolumeCollision",
         "sameNumberCount",
         "sameNumberGroups",
         "hasPrevChapter",
@@ -1158,14 +1418,36 @@ internal object Syntax {
         "ceil" to 1,
         "round" to 1,
         "frac" to 1,
+        TO_NUM to 1,
         "pow" to 2,
+        EXTRACT to 2,
+        EXTRACT_NUM to 2,
         "clamp" to 3,
         "sigmoid" to 3,
         "between" to 3,
     )
 
-    private const val BLANK_NAME_MESSAGE = "Rule name must not be blank"
-    private const val KW_DEDUP_KEY = "dedupKey"
+    private val ZERO_ARG_VIEWS = setOf(
+        "series",
+        "bucket",
+        "sameNumber",
+        "sameGroup",
+        "sameBucketGroup",
+        "unit",
+        "slot",
+    )
+
+    private val AGGREGATE_NAMES = setOf(
+        AGG_COUNT,
+        "any",
+        "all",
+        "sum",
+        "avg",
+        "median",
+        "minOf",
+        "maxOf",
+        "distinctCount",
+    )
 
     private val KEYWORD_RULES = setOf(
         "let",
@@ -1176,6 +1458,7 @@ internal object Syntax {
         KW_DEDUP_KEY,
         "dedupUnit",
         "dedupSticky",
+        "unitScore",
         "candidate",
         "score",
         "tier",
@@ -1211,5 +1494,10 @@ internal object Syntax {
         "ceil",
         "round",
         "frac",
-    )
+        TO_NUM,
+        EXTRACT,
+        EXTRACT_NUM,
+        "bucketAt",
+        "window",
+    ) + ZERO_ARG_VIEWS + AGGREGATE_NAMES
 }

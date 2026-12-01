@@ -5,6 +5,7 @@ import keiyoushi.lib.selexpr.VariableType
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -504,6 +505,7 @@ class ChapterPolicyTest {
                 groupOf = { it.group },
                 marginOf = { 100.0 },
                 orderKeyOf = { it.number },
+                dwellOf = { 1 },
             ),
         )
 
@@ -511,5 +513,120 @@ class ChapterPolicyTest {
             listOf("4B", "10A1", "10A2", "3B", "11D1", "11D2", "2A", "1A"),
             clustered.map { it.id },
         )
+    }
+
+    @Test
+    fun `sticky dwell prevents 1-slot gap or spike hijack and ignores generic groups`() {
+        data class Item(val id: String, val vol: Double?, val number: Double, val group: String?, val score: Double)
+
+        val items = listOf(
+            // Vol 1 Ch 1: A locks in.
+            Item("1a", 1.0, 1.0, "GroupA", 800.0),
+            Item("1b", 1.0, 1.0, "GroupB", 500.0),
+            // Vol 1 Ch 2: GroupA missing (1-slot gap), GroupB wins Ch 2, activeGroup MUST remain GroupA.
+            Item("2b", 1.0, 2.0, "GroupB", 850.0),
+            // Vol 1 Ch 3: GroupA returns within margin (+80 <= 100) -> sticks to GroupA!
+            Item("3a", 1.0, 3.0, "GroupA", 780.0),
+            Item("3b", 1.0, 3.0, "GroupB", 860.0),
+            // Vol 1 Ch 4: Unknown wins by huge margin -> ignored by normalizeClusterGroup, never locks or steals.
+            Item("4u", 1.0, 4.0, "Unknown", 1200.0),
+            Item("4a", 1.0, 4.0, "GroupA", 700.0),
+            // Vol 1 Ch 5 & 6: GroupB wins 2 consecutive slots by > 100 -> dwell=2 switches activeGroup to GroupB!
+            Item("5a", 1.0, 5.0, "GroupA", 500.0),
+            Item("5b", 1.0, 5.0, "GroupB", 900.0),
+            Item("6b", 1.0, 6.0, "GroupB", 900.0),
+            Item("6a", 1.0, 6.0, "GroupA", 500.0),
+            // Vol 1 Ch 7: GroupA ahead by +50 <= 100 -> now sticks to GroupB!
+            Item("7a", 1.0, 7.0, "GroupA", 850.0),
+            Item("7b", 1.0, 7.0, "GroupB", 800.0),
+        )
+
+        val result = deduplicateClusters(
+            items = items,
+            keyOf = { it.number },
+            winnerComparator = Comparator { l, r -> ChapterSelection.compareScoresDescending(l.score, r.score) },
+            sticky = ClusterStickyConfig(
+                scoreOf = { it.score },
+                groupOf = { it.group },
+                marginOf = { 100.0 },
+                orderKeyOf = { it.number },
+                volumeOrderKeyOf = { it.vol },
+            ),
+        )
+
+        assertEquals(
+            listOf("1a", "2b", "3a", "4u", "5b", "6b", "7b"),
+            result.map { it.id },
+        )
+    }
+
+    @Test
+    fun `views lambda aggregates unitScore and dedupSticky dwell evaluate end to end`() = runTest {
+        data class Upload(
+            val id: String,
+            val number: Double,
+            val group: String,
+            val pages: Int,
+            val partial: Boolean = false,
+        )
+
+        val rules = SelExpr.compile(
+            """
+            dedup: number >= 0
+            dedupKey: floor(number)
+            dedupUnit: frac(number) > 0 ? group : null
+            dedupSticky(dwell = 2): 150
+            score: (group == 'A' ? 600 : 500) + (any(sameGroup, u -> u.pages >= 30) ? 10 : 0)
+            unitScore: minOf(unit, u -> u.score) + (sum(unit, u -> u.pages) >= 20 ? 300 : 0)
+            """.trimIndent(),
+            STANDARD_CHAPTER_RULE_VARIABLES,
+        )
+        val policy = ChapterPolicy(
+            variables = STANDARD_CHAPTER_RULE_VARIABLES,
+            adapter = ChapterAdapter<Upload>(
+                id = { it.id },
+                number = { it.number },
+                volume = { null },
+                group = { it.group },
+                pages = { it.pages },
+                isPartial = { it.partial },
+                uploadedAtMillis = { null },
+                bindFields = { item, bind ->
+                    bind("number", item.number)
+                    bind("group", item.group)
+                    bind("pages", item.pages)
+                },
+            ),
+        )
+
+        val items = listOf(
+            // Ch 1: A wins (600 vs 510 because B has a 30p chapter on Ch 2).
+            Upload("1a", 1.0, "A", 20),
+            Upload("1b", 1.0, "B", 20),
+            // Ch 2: split A (10+10=20p -> unitScore 600+300=900) beats B (18p -> unitScore 510)!
+            Upload("2a1", 2.1, "A", 10),
+            Upload("2a2", 2.2, "A", 10),
+            Upload("2b", 2.0, "B", 30),
+        )
+        val report = policy.evaluateAsync(items, rules, now)
+        assertNotNull(report.unitScoreEvaluator)
+        assertEquals(2, report.dedupStickyDwell?.get(items.first()))
+        val merged = deduplicateClusters(
+            items = report.visible,
+            keyOf = { report.dedupKeys?.get(it) },
+            winnerComparator = Comparator { l, r ->
+                ChapterSelection.compareScoresDescending(report.scores.getValue(l), report.scores.getValue(r))
+            },
+            unitOf = { report.dedupUnits?.get(it) },
+            sticky = ClusterStickyConfig(
+                scoreOf = { report.scores.getValue(it) },
+                groupOf = { it.group },
+                marginOf = { report.dedupStickyMargins?.get(it) },
+                orderKeyOf = { it.number },
+                dwellOf = { report.dedupStickyDwell?.get(it) },
+            ),
+            unitScoreOf = report.unitScoreEvaluator,
+        )
+        assertEquals(listOf("1a", "2a1", "2a2"), merged.map { it.id })
     }
 }

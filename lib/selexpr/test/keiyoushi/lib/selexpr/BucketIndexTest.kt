@@ -2,6 +2,7 @@ package keiyoushi.lib.selexpr
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.system.measureNanoTime
@@ -315,5 +316,51 @@ class BucketIndexTest {
         assertEquals(19, fb.decimalPagesSum)
         assertEquals(3, fb.bucketParts)
         assertEquals(28, fb.bucketDecimalPagesSum)
+    }
+
+    @Test
+    fun `collision-based volume scoping merges uncollided volumes and isolates collided ones`() {
+        val uncollided = listOf(
+            Chapter(1.0, "1", "A", 20),
+            Chapter(2.0, null, "B", 20),
+            Chapter(20.0, "3", "A", 20),
+            Chapter(20.0, null, "B", 20),
+        )
+        val uncollidedIdx = index(uncollided)
+        assertFalse(uncollidedIdx.hasVolumeCollision)
+        assertFalse(uncollidedIdx.facts(uncollided[2]).hasVolumeCollision)
+        // Vol 3 Ch 20 and Vol null Ch 20 share the same local bucket when there is no collision.
+        assertEquals(2, uncollidedIdx.facts(uncollided[2]).sameNumberCount)
+        assertEquals(2, uncollidedIdx.facts(uncollided[3]).sameNumberCount)
+
+        val collided = listOf(
+            Chapter(1.0, "1", "A", 20),
+            Chapter(1.0, "2", "B", 20),
+            Chapter(20.0, "3", "A", 20),
+            Chapter(20.0, null, "B", 20),
+        )
+        val collidedIdx = index(collided)
+        assertTrue(collidedIdx.hasVolumeCollision)
+        assertTrue(collidedIdx.facts(collided[2]).hasVolumeCollision)
+        assertEquals(1, collidedIdx.facts(collided[2]).sameNumberCount)
+        assertEquals(1, collidedIdx.facts(collided[3]).sameNumberCount)
+    }
+
+    @Test
+    fun `sameGroupIntegerPages ignores partial and isBucketCleanBody checks cross-group decimals`() {
+        val partialFull = Chapter(10.0, null, "GroupA", 20, partial = true)
+        val nonPartial = Chapter(10.0, null, "GroupB", 22, partial = false)
+        val decA = Chapter(10.1, null, "GroupA", 10)
+        val decB = Chapter(10.2, null, "GroupB", 12)
+        val idx = index(listOf(partialFull, nonPartial, decA, decB))
+
+        // fullSameGroupPages excludes partial=true, whereas sameGroupIntegerPages includes it.
+        assertNull(idx.facts(decA).fullSameGroupPages)
+        assertEquals(20, idx.facts(decA).sameGroupIntegerPages)
+        assertEquals(22, idx.facts(decB).sameGroupIntegerPages)
+        // bucketDecimalPagesSum = 10 + 12 = 22 == fullPages (22) -> isBucketCleanBody = true, even though GroupA isCleanBody = false!
+        assertFalse(idx.facts(decA).isCleanBody)
+        assertTrue(idx.facts(decA).isBucketCleanBody)
+        assertTrue(idx.facts(decB).isBucketCleanBody)
     }
 }

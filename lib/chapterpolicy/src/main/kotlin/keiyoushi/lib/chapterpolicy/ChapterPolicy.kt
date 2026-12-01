@@ -4,15 +4,22 @@ import keiyoushi.lib.selexpr.BucketFacts
 import keiyoushi.lib.selexpr.BucketIndex
 import keiyoushi.lib.selexpr.EvaluationFrame
 import keiyoushi.lib.selexpr.Rules
+import keiyoushi.lib.selexpr.SeriesViewContext
+import keiyoushi.lib.selexpr.SeriesViewItem
 import keiyoushi.lib.selexpr.VariableType
-import keiyoushi.lib.selexpr.dedupSticky
+import keiyoushi.lib.selexpr.bindSeriesView
+import keiyoushi.lib.selexpr.captureViewItem
+import keiyoushi.lib.selexpr.createSeriesViewContext
+import keiyoushi.lib.selexpr.dedupStickyWithDwell
 import keiyoushi.lib.selexpr.dedupUnit
+import keiyoushi.lib.selexpr.evaluateUnitScore
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import java.util.IdentityHashMap
 import java.util.Locale
 
 private const val MILLIS_PER_DAY = 86_400_000.0
@@ -34,6 +41,9 @@ public val BUCKET_FACT_VARIABLES: Set<String> = setOf(
     "bucketParts",
     "bucketDecimalPagesSum",
     "fullSameGroupPages",
+    "sameGroupIntegerPages",
+    "isBucketCleanBody",
+    "hasVolumeCollision",
     "sameNumberCount",
     "sameNumberGroups",
     "hasPrevChapter",
@@ -89,6 +99,9 @@ public val STANDARD_CHAPTER_RULE_VARIABLES: Map<String, VariableType> = mapOf(
     "bucketParts" to VariableType.NUMBER,
     "bucketDecimalPagesSum" to VariableType.NUMBER,
     "fullSameGroupPages" to VariableType.NUMBER,
+    "sameGroupIntegerPages" to VariableType.NUMBER,
+    "isBucketCleanBody" to VariableType.BOOLEAN,
+    "hasVolumeCollision" to VariableType.BOOLEAN,
     "sameNumberCount" to VariableType.NUMBER,
     "sameNumberGroups" to VariableType.NUMBER,
     "hasPrevChapter" to VariableType.BOOLEAN,
@@ -124,6 +137,9 @@ public class PolicyResult<T>(
     public val dedupKeys: Map<T, Any?>? = null,
     public val dedupUnits: Map<T, Any?>? = null,
     public val dedupStickyMargins: Map<T, Double>? = null,
+    public val dedupStickyDwell: Map<T, Int>? = null,
+    public val hasVolumeCollision: Boolean = false,
+    public val unitScoreEvaluator: ((slotItems: List<T>, unitItems: List<T>) -> Double)? = null,
 ) {
     public val visible: List<T> get() = items.filterNot { it in hidden }
 }
@@ -161,7 +177,7 @@ public class ChapterPolicy<T>(
         val likesNeeded = usesLikes(rules) || forceLikes
         val likes = if (likesNeeded && fetchLikes != null) fetchLikes() else null
         val context = prepareEvaluation(items, rules, nowMillis, likes)
-        return evaluateSlice(context, context.eligible).toPolicyResult(context.eligible, likes)
+        return mergeSlices(context, listOf(evaluateSlice(context, context.eligible)), likes)
     }
 
     /**
@@ -187,7 +203,7 @@ public class ChapterPolicy<T>(
             val context = prepareEvaluation(items, rules, nowMillis, likes)
             val eligible = context.eligible
             if (eligible.size < PARALLEL_EVAL_THRESHOLD) {
-                evaluateSlice(context, eligible).toPolicyResult(eligible, likes)
+                mergeSlices(context, listOf(evaluateSlice(context, eligible)), likes)
             } else {
                 val workers = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
                 val chunkSize = (eligible.size + workers - 1) / workers
@@ -196,7 +212,7 @@ public class ChapterPolicy<T>(
                         async { evaluateSlice(context, chunk) }
                     }.awaitAll()
                 }
-                mergeSlices(eligible, slices, likes, rules.hasDedupPolicy, rules.hasDedupUnitRules, rules.hasDedupStickyRules)
+                mergeSlices(context, slices, likes)
             }
         }
     }
@@ -211,6 +227,10 @@ public class ChapterPolicy<T>(
         val likes: Map<String, Int>?,
         val bindLikes: Boolean,
         val hasLabels: Boolean,
+        val viewItems: List<SeriesViewItem>?,
+        val viewContext: SeriesViewContext?,
+        val itemIndexMap: IdentityHashMap<T, Int>?,
+        val hasVolumeCollision: Boolean,
     )
 
     private class SliceResult<T>(
@@ -220,9 +240,8 @@ public class ChapterPolicy<T>(
         val dedupKeys: HashMap<T, Any?>? = null,
         val dedupUnits: HashMap<T, Any?>? = null,
         val dedupStickyMargins: HashMap<T, Double>? = null,
-    ) {
-        fun toPolicyResult(eligible: List<T>, likes: Map<String, Int>?): PolicyResult<T> = PolicyResult(eligible, hidden, scores, labels, likes, dedupKeys, dedupUnits, dedupStickyMargins)
-    }
+        val dedupStickyDwell: HashMap<T, Int>? = null,
+    )
 
     private fun prepareEvaluation(
         items: List<T>,
@@ -247,6 +266,44 @@ public class ChapterPolicy<T>(
         val needsSeriesBaselines = rules.variables.any { it in SERIES_BASELINE_VARIABLES && it != "groupChapters" }
         val seriesBaselines = if (needsSeriesBaselines) computeSeriesBaselines(eligible) else null
         val groupCounts = if ("groupChapters" in rules.variables) computeGroupCounts(eligible) else null
+        val bindLikes = usesLikes(rules)
+        val needsViews = rules.usesViews || rules.hasUnitScoreRules
+        var viewItems: List<SeriesViewItem>? = null
+        var viewContext: SeriesViewContext? = null
+        var itemIndexMap: IdentityHashMap<T, Int>? = null
+        if (needsViews) {
+            val captured = ArrayList<SeriesViewItem>(eligible.size)
+            val indexMap = IdentityHashMap<T, Int>(eligible.size)
+            val frame = rules.newFrame()
+            eligible.forEachIndexed { index, item ->
+                frame.clear()
+                bindItemToFrame(
+                    frame = frame,
+                    allowed = rules.variables,
+                    item = item,
+                    nowMillis = nowMillis,
+                    likes = likes,
+                    bindLikes = bindLikes,
+                    bucketIndex = bucketIndex,
+                    seriesBaselines = seriesBaselines,
+                    groupCounts = groupCounts,
+                )
+                captured.add(
+                    frame.captureViewItem(
+                        chapterNumber = adapter.number(item),
+                        volume = adapter.volume(item),
+                        group = adapter.group(item),
+                    ),
+                )
+                indexMap[item] = index
+            }
+            viewItems = captured
+            viewContext = rules.createSeriesViewContext(captured)
+            itemIndexMap = indexMap
+        }
+        val hasVolumeCollision = bucketIndex?.hasVolumeCollision
+            ?: viewContext?.hasVolumeCollision
+            ?: detectVolumeCollision(eligible)
         return EvaluationContext(
             rules = rules,
             nowMillis = nowMillis,
@@ -255,9 +312,35 @@ public class ChapterPolicy<T>(
             seriesBaselines = seriesBaselines,
             groupCounts = groupCounts,
             likes = likes,
-            bindLikes = usesLikes(rules),
+            bindLikes = bindLikes,
             hasLabels = rules.labels.isNotEmpty(),
+            viewItems = viewItems,
+            viewContext = viewContext,
+            itemIndexMap = itemIndexMap,
+            hasVolumeCollision = hasVolumeCollision,
         )
+    }
+
+    private fun bindItemToFrame(
+        frame: EvaluationFrame,
+        allowed: Set<String>,
+        item: T,
+        nowMillis: Long,
+        likes: Map<String, Int>?,
+        bindLikes: Boolean,
+        bucketIndex: BucketIndex<T>?,
+        seriesBaselines: SeriesBaselines?,
+        groupCounts: Map<String, Int>?,
+    ) {
+        val bind = guardedBinder(frame, allowed)
+        adapter.bindFields(item, bind)
+        bind("ageDays", chapterAgeDays(nowMillis, adapter.uploadedAtMillis(item)))
+        if (bindLikes) bind("likes", likes?.get(adapter.id(item)) ?: 0)
+        bucketIndex?.let { bindFacts(it.facts(item), bind) }
+        seriesBaselines?.let { bindSeriesBaselines(it, bind) }
+        groupCounts?.let { counts ->
+            bind("groupChapters", normalizedGroupKey(item)?.let(counts::get))
+        }
     }
 
     private fun evaluateSlice(context: EvaluationContext<T>, slice: List<T>): SliceResult<T> {
@@ -269,23 +352,34 @@ public class ChapterPolicy<T>(
         val dedupKeys = if (rules.hasDedupPolicy) HashMap<T, Any?>() else null
         val dedupUnits = if (rules.hasDedupUnitRules) HashMap<T, Any?>() else null
         val dedupStickyMargins = if (rules.hasDedupStickyRules) HashMap<T, Double>() else null
+        val dedupStickyDwell = if (rules.hasDedupStickyRules) HashMap<T, Int>() else null
 
         for (item in slice) {
             frame.clear()
-            val bind = guardedBinder(frame, rules.variables)
-            adapter.bindFields(item, bind)
-            bind("ageDays", chapterAgeDays(context.nowMillis, adapter.uploadedAtMillis(item)))
-            if (context.bindLikes) bind("likes", context.likes?.get(adapter.id(item)) ?: 0)
-            context.bucketIndex?.let { bindFacts(it.facts(item), bind) }
-            context.seriesBaselines?.let { bindSeriesBaselines(it, bind) }
-            context.groupCounts?.let { counts ->
-                bind("groupChapters", normalizedGroupKey(item)?.let(counts::get))
+            bindItemToFrame(
+                frame = frame,
+                allowed = rules.variables,
+                item = item,
+                nowMillis = context.nowMillis,
+                likes = context.likes,
+                bindLikes = context.bindLikes,
+                bucketIndex = context.bucketIndex,
+                seriesBaselines = context.seriesBaselines,
+                groupCounts = context.groupCounts,
+            )
+            val viewIdx = context.itemIndexMap?.get(item) ?: -1
+            if (context.viewContext != null && viewIdx >= 0) {
+                frame.bindSeriesView(context.viewContext, viewIdx)
             }
 
             if (rules.hides(frame)) {
                 hidden += item
             } else {
-                scores[item] = rules.score(frame)
+                val itemScore = rules.score(frame)
+                scores[item] = itemScore
+                if (context.viewItems != null && viewIdx >= 0) {
+                    context.viewItems[viewIdx].setScore(itemScore)
+                }
                 if (context.hasLabels) labels[item] = rules.matchedLabels(frame)
                 if (dedupKeys != null && rules.dedups(frame)) {
                     if (rules.hasDedupKeyRules) {
@@ -298,27 +392,28 @@ public class ChapterPolicy<T>(
                     rules.dedupUnit(frame)?.let { unit -> dedupUnits[item] = unit }
                 }
                 if (dedupStickyMargins != null) {
-                    rules.dedupSticky(frame)?.let { margin -> dedupStickyMargins[item] = margin }
+                    val (margin, dwell) = rules.dedupStickyWithDwell(frame)
+                    if (margin != null) dedupStickyMargins[item] = margin
+                    if (dwell != null && dedupStickyDwell != null) dedupStickyDwell[item] = dwell
                 }
             }
         }
-        return SliceResult(hidden, scores, labels, dedupKeys, dedupUnits, dedupStickyMargins)
+        return SliceResult(hidden, scores, labels, dedupKeys, dedupUnits, dedupStickyMargins, dedupStickyDwell)
     }
 
     private fun mergeSlices(
-        eligible: List<T>,
+        context: EvaluationContext<T>,
         slices: List<SliceResult<T>>,
         likes: Map<String, Int>?,
-        hasDedupPolicy: Boolean,
-        hasDedupUnits: Boolean,
-        hasDedupSticky: Boolean,
     ): PolicyResult<T> {
+        val rules = context.rules
         val hidden = HashSet<T>()
-        val scores = HashMap<T, Double>(eligible.size)
+        val scores = HashMap<T, Double>(context.eligible.size)
         val labels = HashMap<T, List<String>>()
-        val dedupKeys = if (hasDedupPolicy) HashMap<T, Any?>() else null
-        val dedupUnits = if (hasDedupUnits) HashMap<T, Any?>() else null
-        val dedupStickyMargins = if (hasDedupSticky) HashMap<T, Double>() else null
+        val dedupKeys = if (rules.hasDedupPolicy) HashMap<T, Any?>() else null
+        val dedupUnits = if (rules.hasDedupUnitRules) HashMap<T, Any?>() else null
+        val dedupStickyMargins = if (rules.hasDedupStickyRules) HashMap<T, Double>() else null
+        val dedupStickyDwell = if (rules.hasDedupStickyRules) HashMap<T, Int>() else null
         for (slice in slices) {
             hidden.addAll(slice.hidden)
             scores.putAll(slice.scores)
@@ -332,8 +427,65 @@ public class ChapterPolicy<T>(
             if (dedupStickyMargins != null && slice.dedupStickyMargins != null) {
                 dedupStickyMargins.putAll(slice.dedupStickyMargins)
             }
+            if (dedupStickyDwell != null && slice.dedupStickyDwell != null) {
+                dedupStickyDwell.putAll(slice.dedupStickyDwell)
+            }
         }
-        return PolicyResult(eligible, hidden, scores, labels, likes, dedupKeys, dedupUnits, dedupStickyMargins)
+        return PolicyResult(
+            items = context.eligible,
+            hidden = hidden,
+            scores = scores,
+            labels = labels,
+            likes = likes,
+            dedupKeys = dedupKeys,
+            dedupUnits = dedupUnits,
+            dedupStickyMargins = dedupStickyMargins,
+            dedupStickyDwell = dedupStickyDwell,
+            hasVolumeCollision = context.hasVolumeCollision,
+            unitScoreEvaluator = buildUnitScoreEvaluator(context, scores),
+        )
+    }
+
+    private fun buildUnitScoreEvaluator(
+        context: EvaluationContext<T>,
+        scores: Map<T, Double>,
+    ): ((List<T>, List<T>) -> Double)? {
+        val rules = context.rules
+        val viewContext = context.viewContext
+        val viewItems = context.viewItems
+        val indexMap = context.itemIndexMap
+        if (!rules.hasUnitScoreRules || viewContext == null || viewItems == null || indexMap == null) {
+            return null
+        }
+        val evalFrame = rules.newFrame()
+        evalFrame.bindSeriesView(viewContext, 0)
+        return { slotItems, unitItems ->
+            val unitViewItems = unitItems.mapNotNull { indexMap[it]?.let(viewItems::get) }
+            val slotViewItems = slotItems.mapNotNull { indexMap[it]?.let(viewItems::get) }
+            val customScore = if (unitViewItems.isNotEmpty()) {
+                rules.evaluateUnitScore(evalFrame, unitViewItems, slotViewItems)
+            } else {
+                null
+            }
+            customScore ?: unitItems.minOf { scores[it] ?: 0.0 }
+        }
+    }
+
+    private fun detectVolumeCollision(items: List<T>): Boolean {
+        val seenByInt = HashMap<Int, String>()
+        for (item in items) {
+            val vol = adapter.volume(item)?.trim()?.takeIf { it.isNotEmpty() }?.lowercase(Locale.ROOT) ?: continue
+            val ch = adapter.number(item) ?: continue
+            if (!ch.isFinite() || ch < 0.0) continue
+            val intPart = ch.toInt()
+            val prev = seenByInt[intPart]
+            if (prev == null) {
+                seenByInt[intPart] = vol
+            } else if (prev != vol) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun normalizedGroupKey(item: T): String? = adapter.group(item)
@@ -378,6 +530,9 @@ public class ChapterPolicy<T>(
         bind("bucketParts", facts.bucketParts)
         bind("bucketDecimalPagesSum", facts.bucketDecimalPagesSum)
         bind("fullSameGroupPages", facts.fullSameGroupPages)
+        bind("sameGroupIntegerPages", facts.sameGroupIntegerPages)
+        bind("isBucketCleanBody", facts.isBucketCleanBody)
+        bind("hasVolumeCollision", facts.hasVolumeCollision)
         bind("sameNumberCount", facts.sameNumberCount)
         bind("sameNumberGroups", facts.sameNumberGroups)
         bind("hasPrevChapter", facts.hasPrevChapter)

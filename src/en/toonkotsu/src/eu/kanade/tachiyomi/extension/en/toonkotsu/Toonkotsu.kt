@@ -285,6 +285,8 @@ abstract class Toonkotsu :
                     groupOf = { it.groupName },
                     marginOf = { stickyMargins[it] },
                     orderKeyOf = { it.number },
+                    volumeOrderKeyOf = { if (report.hasVolumeCollision) it.numericVolume else null },
+                    dwellOf = { report.dedupStickyDwell?.get(it) },
                 )
             } else {
                 null
@@ -293,7 +295,7 @@ abstract class Toonkotsu :
                 items = visibleUploads,
                 keyOf = { upload ->
                     if (upload in policyDedupKeys) {
-                        policyDedupKeys[upload] ?: upload.row(byVolume, byGroup = false)
+                        policyDedupKeys[upload] ?: upload.row(report.hasVolumeCollision, byGroup = false)
                     } else {
                         null
                     }
@@ -301,6 +303,7 @@ abstract class Toonkotsu :
                 winnerComparator = winnerComparator,
                 unitOf = { upload -> report.dedupUnits?.get(upload) },
                 sticky = stickyConfig,
+                unitScoreOf = report.unitScoreEvaluator,
             )
         } else {
             when (mode) {
@@ -495,9 +498,9 @@ abstract class Toonkotsu :
         EditTextPreference(screen.context).apply {
             key = PREF_CHAPTER_RULES
             title = "Chapter scoring rules"
-            summary = "The whole chapter policy, one rule per line: `score:`, `hide:`, `keep:`, `dedup:`, `dedupKey:`, `dedupUnit:`, `dedupSticky:`, " +
+            summary = "The whole chapter policy, one rule per line: `score:`, `unitScore:`, `hide:`, `keep:`, `dedup:`, `dedupKey:`, `dedupUnit:`, `dedupSticky:`, " +
                 "`candidate:`, `label '<Text>':`, `tier(<points>):`, `veto(<points>):`, `<points>:` or `let <name> =` followed by an expression. " +
-                "Uploads of a chapter are ranked by the summed scores; `hide:` rules remove uploads in every mode unless overridden by `keep:`"
+                "Supports `when (...) { ... } else { ... }`, views (`series`, `bucket`, `sameNumber`, `sameGroup`, `sameBucketGroup`, `bucketAt`, `window`, `unit`, `slot`) with aggregates (`count`, `any`, `all`, `sum`, `avg`, `median`, `minOf`, `maxOf`, `distinctCount`), `extract`, `extractNum`, `toNum`."
             dialogTitle = "Chapter scoring rules"
             dialogMessage = """
                 Available values:
@@ -506,7 +509,7 @@ abstract class Toonkotsu :
                 Series baselines: seriesChapterCount, seriesMedianPages, seriesMedianWidth, seriesMedianMbPerPage, groupChapters
                 Preferences: preferredSources, preferredGroups, preferredScanlators
                 Ranks: sourceRank, groupRank (0-based when matched, null otherwise)
-                Bucket facts: isDecimal, parts, bucketParts, fullExists, fullSameGroup, fullExistsAnyVolume, fullPages, fullSameGroupPages, decimalPagesSum, bucketDecimalPagesSum, isCleanBody, sameNumberCount, sameNumberGroups, hasPrevChapter, hasNextChapter
+                Bucket facts: isDecimal, parts, bucketParts, fullExists, fullSameGroup, fullExistsAnyVolume, fullPages, fullSameGroupPages, sameGroupIntegerPages, decimalPagesSum, bucketDecimalPagesSum, isCleanBody, isBucketCleanBody, hasVolumeCollision, sameNumberCount, sameNumberGroups, hasPrevChapter, hasNextChapter
             """.trimIndent()
             setDefaultValue(DEFAULT_CHAPTER_RULES)
             setOnBindEditTextListener { editText ->

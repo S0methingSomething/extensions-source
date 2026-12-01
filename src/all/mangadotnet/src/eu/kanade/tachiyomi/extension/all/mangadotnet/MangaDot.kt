@@ -769,9 +769,9 @@ abstract class MangaDot :
         val rulesPref = EditTextPreference(screen.context).apply {
             key = CHAPTER_RULES
             title = "Chapter scoring rules"
-            summary = "The whole chapter policy, one rule per line: `score:`, `hide:`, `keep:`, `dedup:`, `dedupKey:`, `dedupUnit:`, `dedupSticky:`, " +
+            summary = "The whole chapter policy, one rule per line: `score:`, `unitScore:`, `hide:`, `keep:`, `dedup:`, `dedupKey:`, `dedupUnit:`, `dedupSticky:`, " +
                 "`candidate:`, `label '<Text>':`, `tier(<points>):`, `veto(<points>):`, `<points>:` or `let <name> =` followed by an expression. " +
-                "`keep:` overrides `hide:`; `dedup:` / `dedupKey:` / `dedupUnit:` / `dedupSticky:` control chapter deduplication (highest score wins, ties use scanlator priority)."
+                "Supports `when (...) { ... } else { ... }`, views (`series`, `bucket`, `sameNumber`, `sameGroup`, `sameBucketGroup`, `bucketAt`, `window`, `unit`, `slot`) with aggregates (`count`, `any`, `all`, `sum`, `avg`, `median`, `minOf`, `maxOf`, `distinctCount`), `extract`, `extractNum`, `toNum`."
             dialogTitle = "Chapter scoring rules"
             dialogMessage = """
                 Available values:
@@ -780,7 +780,7 @@ abstract class MangaDot :
                 Series baselines: seriesChapterCount, seriesMedianPages, seriesMedianWidth, seriesMedianMbPerPage, groupChapters
                 Preferences: preferredScanlators, preferredGroups (same list), groupRank, preferredSources, sourceRank
                 Ported-rule stubs (null/neutral): slug, isAlt, size, width, likes
-                Bucket facts: isDecimal, parts, bucketParts, fullExists, fullSameGroup, fullExistsAnyVolume, fullPages, fullSameGroupPages, decimalPagesSum, bucketDecimalPagesSum, isCleanBody, sameNumberCount, sameNumberGroups, hasPrevChapter, hasNextChapter
+                Bucket facts: isDecimal, parts, bucketParts, fullExists, fullSameGroup, fullExistsAnyVolume, fullPages, fullSameGroupPages, sameGroupIntegerPages, decimalPagesSum, bucketDecimalPagesSum, isCleanBody, isBucketCleanBody, hasVolumeCollision, sameNumberCount, sameNumberGroups, hasPrevChapter, hasNextChapter
             """.trimIndent()
             setDefaultValue("")
             setOnBindEditTextListener { editText ->

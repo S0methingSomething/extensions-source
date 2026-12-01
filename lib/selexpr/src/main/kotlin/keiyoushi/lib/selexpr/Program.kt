@@ -20,6 +20,22 @@ internal const val HAS_WORD = "hasWord"
 internal const val HAS_GROUP = "hasGroup"
 internal const val HAS_COMPACT = "hasCompact"
 internal const val MATCHES = "matches"
+internal const val EXTRACT = "extract"
+internal const val EXTRACT_NUM = "extractNum"
+internal const val TO_NUM = "toNum"
+internal const val SCORE_PSEUDO_VAR = "score"
+
+internal enum class ViewKind {
+    SERIES,
+    BUCKET,
+    SAME_NUMBER,
+    SAME_GROUP,
+    SAME_BUCKET_GROUP,
+    BUCKET_AT,
+    WINDOW,
+    UNIT,
+    SLOT,
+}
 
 internal sealed interface ExprNode {
     val id: Int
@@ -35,6 +51,32 @@ internal class LiteralNode(
 internal class VariableNode(
     override val id: Int,
     val name: String,
+    override val type: ValueType,
+) : ExprNode
+
+internal class LambdaFieldNode(
+    override val id: Int,
+    val paramName: String,
+    val depth: Int,
+    val variableName: String,
+    override val type: ValueType,
+) : ExprNode
+
+internal class ViewNode(
+    override val id: Int,
+    val kind: ViewKind,
+    val argument: ExprNode? = null,
+) : ExprNode {
+    override val type: ValueType = ValueType.LIST
+}
+
+internal class AggregateNode(
+    override val id: Int,
+    val name: String,
+    val view: ViewNode,
+    val paramName: String? = null,
+    val lambdaDepth: Int = 0,
+    val body: ExprNode? = null,
     override val type: ValueType,
 ) : ExprNode
 
@@ -121,6 +163,31 @@ internal class NodeFactory {
         val key = VariableKey(name)
         canonical[key]?.let { return it as VariableNode }
         return intern(key) { id -> VariableNode(id, name, type) }
+    }
+
+    fun lambdaField(paramName: String, depth: Int, variableName: String, type: ValueType): LambdaFieldNode {
+        val key = LambdaFieldKey(paramName, depth, variableName)
+        canonical[key]?.let { return it as LambdaFieldNode }
+        return intern(key) { id -> LambdaFieldNode(id, paramName, depth, variableName, type) }
+    }
+
+    fun view(kind: ViewKind, argument: ExprNode? = null): ViewNode {
+        val key = ViewKey(kind, argument?.id ?: -1)
+        canonical[key]?.let { return it as ViewNode }
+        return intern(key) { id -> ViewNode(id, kind, argument) }
+    }
+
+    fun aggregate(
+        name: String,
+        view: ViewNode,
+        paramName: String? = null,
+        lambdaDepth: Int = 0,
+        body: ExprNode? = null,
+        type: ValueType,
+    ): AggregateNode {
+        val key = AggregateKey(name, view.id, lambdaDepth, body?.id ?: -1)
+        canonical[key]?.let { return it as AggregateNode }
+        return intern(key) { id -> AggregateNode(id, name, view, paramName, lambdaDepth, body, type) }
     }
 
     fun binding(expression: ExprNode): BindingNode {
@@ -223,7 +290,7 @@ internal class NodeFactory {
                 groupNeedles = resolved.filterNotNull().flatten()
                     .flatMapTo(HashSet()) { Values.canonicalGroupVariants(it) }
             }
-        } else if (name == MATCHES) {
+        } else if (name == MATCHES || name == EXTRACT || name == EXTRACT_NUM) {
             val pattern = (arguments.getOrNull(1) as? LiteralNode)?.value as? String
             regex = pattern?.let { compileRegex(it) }
         }
@@ -273,6 +340,9 @@ internal class NodeFactory {
             }
         }
         is VariableNode,
+        is LambdaFieldNode,
+        is ViewNode,
+        is AggregateNode,
         is UnaryNode,
         is BinaryNode,
         is TernaryNode,
@@ -308,8 +378,8 @@ internal class NodeFactory {
 
     private fun callType(name: String): ValueType = when (name) {
         INCLUDES, MATCHES, HAS_WORD, HAS_GROUP, HAS_COMPACT, "empty", "between" -> ValueType.BOOLEAN
-        "min", "max", "abs", "clamp", "exp", "ln", "sigmoid", "sqrt", "pow", "tanh", "log1p", "log10", "softplus", "len", "floor", "ceil", "round", "frac" -> ValueType.NUMBER
-        "norm" -> ValueType.STRING
+        "min", "max", "abs", "clamp", "exp", "ln", "sigmoid", "sqrt", "pow", "tanh", "log1p", "log10", "softplus", "len", "floor", "ceil", "round", "frac", EXTRACT_NUM, TO_NUM -> ValueType.NUMBER
+        "norm", EXTRACT -> ValueType.STRING
         "coalesce" -> ValueType.UNKNOWN
         else -> ValueType.UNKNOWN
     }
@@ -318,6 +388,9 @@ internal class NodeFactory {
 
     private data class LiteralKey(val value: Any?) : NodeKey
     private data class VariableKey(val name: String) : NodeKey
+    private data class LambdaFieldKey(val paramName: String, val depth: Int, val variableName: String) : NodeKey
+    private data class ViewKey(val kind: ViewKind, val argumentId: Int) : NodeKey
+    private data class AggregateKey(val name: String, val viewId: Int, val lambdaDepth: Int, val bodyId: Int) : NodeKey
     private data class BindingKey(val expressionId: Int) : NodeKey
     private data class UnaryKey(val operator: String, val childId: Int) : NodeKey
     private data class BinaryKey(val operator: String, val leftId: Int, val rightId: Int) : NodeKey
@@ -382,6 +455,9 @@ internal fun ExprNode.literalField(): String? = when (this) {
     is TernaryNode,
     is ArrayNode,
     is CallNode,
+    is LambdaFieldNode,
+    is ViewNode,
+    is AggregateNode,
     -> null
 }
 
@@ -400,13 +476,16 @@ internal fun ExprNode.evaluationCost(): Int {
         is CallNode -> when (name) {
             INCLUDES, HAS_WORD, HAS_COMPACT -> 1
             HAS_GROUP -> 2
-            MATCHES -> 2
+            MATCHES, EXTRACT, EXTRACT_NUM -> 2
             else -> 0
         }
         is UnaryNode -> child.evaluationCost()
         is BindingNode -> expression.evaluationCost()
+        is AggregateNode -> 3
+        is ViewNode -> 2
         is LiteralNode,
         is VariableNode,
+        is LambdaFieldNode,
         is TernaryNode,
         is ArrayNode,
         -> 0
@@ -460,6 +539,7 @@ internal class DedupKeyRule(
     val id: String? = null,
     val description: String? = null,
     val rawExpression: ExprNode = expression,
+    val dwell: Int? = null,
 )
 
 internal class CandidateRule(
@@ -483,6 +563,7 @@ internal class PolicyDirectives(
     val dedupKeyRules: List<DedupKeyRule> = emptyList(),
     val dedupUnitRules: List<DedupKeyRule> = emptyList(),
     val dedupStickyRules: List<DedupKeyRule> = emptyList(),
+    val unitScoreRules: List<DedupKeyRule> = emptyList(),
 )
 
 internal class Program(
@@ -500,10 +581,19 @@ internal class Program(
     val dedupKeyRules: List<DedupKeyRule> get() = directives.dedupKeyRules
     val dedupUnitRules: List<DedupKeyRule> get() = directives.dedupUnitRules
     val dedupStickyRules: List<DedupKeyRule> get() = directives.dedupStickyRules
+    val unitScoreRules: List<DedupKeyRule> get() = directives.unitScoreRules
     val nodeCount: Int get() = factory.nodeCount
     val matcherCount: Int get() = factory.matcherCount()
     val variableNames: Array<String> = variables.sorted().toTypedArray()
     val variableSlots: Map<String, Int> = variableNames.withIndex().associate { (index, name) -> name to index }
+    val usesViews: Boolean = scoreRules.any { it.expression.nodeMeta().usesViews } ||
+        hideRules.any { it.expression.nodeMeta().usesViews } ||
+        keepRules.any { it.expression.nodeMeta().usesViews } ||
+        dedupRules.any { it.expression.nodeMeta().usesViews } ||
+        (dedupKeyRules + dedupUnitRules + dedupStickyRules + unitScoreRules).any {
+            it.expression.nodeMeta().usesViews || it.gate?.nodeMeta()?.usesViews == true
+        } ||
+        labelRules.any { it.expression.nodeMeta().usesViews }
 }
 
 /** A dense, reusable binding frame for one compiled rule set. */
@@ -525,10 +615,51 @@ public class EvaluationFrame internal constructor(
         }
     }
     private var generation = 1
+    internal var viewContext: SeriesViewContext? = null
+    internal var currentViewItemIndex: Int = -1
+    internal var clusterUnitItems: List<ItemViewData>? = null
+    internal var clusterSlotItems: List<ItemViewData>? = null
+    internal var lambdaItems: Array<ItemViewData?>? = null
+
+    internal fun ensureLambdaItems(): Array<ItemViewData?> = lambdaItems ?: arrayOfNulls<ItemViewData>(MAX_LAMBDA_DEPTH).also { lambdaItems = it }
+
+    internal fun captureSnapshot(
+        chapterNumber: Double? = null,
+        volume: String? = null,
+        group: String? = null,
+        score: Double = 0.0,
+    ): ItemViewData = ItemViewData(
+        numeric = numeric.copyOf(),
+        booleans = booleans.copyOf(),
+        objects = objects.copyOf(),
+        presence = presence.copyOf(),
+        chapterNumber = chapterNumber,
+        volume = volume,
+        group = group,
+    ).also { it.score = score }
+
+    internal fun loadSnapshot(snapshot: ItemViewData) {
+        invalidate()
+        snapshot.numeric.copyInto(numeric)
+        snapshot.booleans.copyInto(booleans)
+        snapshot.objects.copyInto(objects)
+        snapshot.presence.copyInto(presence)
+    }
+
+    internal fun snapshotValue(snapshot: ItemViewData, slot: Int): Any? = when (snapshot.presence[slot]) {
+        PRESENCE_NUMERIC -> snapshot.numeric[slot].takeUnless { it.isNaN() }
+        PRESENCE_BOOLEAN -> snapshot.booleans[slot]
+        PRESENCE_OBJECT -> snapshot.objects[slot]
+        else -> throw SelExprException("No value provided for variable '${variableNames[slot]}'")
+    }
 
     /** Sets or replaces a variable in this frame. */
     public fun set(name: String, value: Any?) {
         val slot = slots[name] ?: throw IllegalArgumentException("Unknown variable '$name'")
+        setSlot(slot, value)
+    }
+
+    internal fun setSlot(slot: Int, value: Any?) {
         invalidate()
         when (value) {
             null -> {
@@ -565,6 +696,11 @@ public class EvaluationFrame internal constructor(
         numeric.fill(Double.NaN)
         booleans.fill(false)
         objects.fill(null)
+        viewContext = null
+        currentViewItemIndex = -1
+        clusterUnitItems = null
+        clusterSlotItems = null
+        lambdaItems?.fill(null)
     }
 
     internal fun value(slot: Int): Any? = when (presence[slot]) {
@@ -609,10 +745,11 @@ public class EvaluationFrame internal constructor(
         return cache.getOrPut(key) { matcher.matchLowercase(key) }
     }
 
-    private companion object {
+    internal companion object {
         const val PRESENCE_NUMERIC = 1.toByte()
         const val PRESENCE_BOOLEAN = 2.toByte()
         const val PRESENCE_OBJECT = 3.toByte()
+        const val MAX_LAMBDA_DEPTH = 8
     }
 }
 
@@ -642,6 +779,12 @@ public class Rules internal constructor(internal val program: Program) {
 
     /** True when any `dedupSticky:` rule is compiled into this policy. */
     public val hasDedupStickyRules: Boolean get() = program.dedupStickyRules.isNotEmpty()
+
+    /** True when any `unitScore:` rule is compiled into this policy. */
+    public val hasUnitScoreRules: Boolean get() = program.unitScoreRules.isNotEmpty()
+
+    /** True when any rule references a view or lambda aggregate. */
+    public val usesViews: Boolean get() = program.usesViews
 
     /** True when policy-driven deduplication (`dedup:` or `dedupKey:`) is configured. */
     public val hasDedupPolicy: Boolean get() = hasDedupRules || hasDedupKeyRules
@@ -810,15 +953,30 @@ public class Rules internal constructor(internal val program: Program) {
             if (fired) dedupMatched = true
             traces += RuleTrace(rule.id, rule.description, RuleKind.DEDUP, null, null, null, fired, rawHeld && !fired)
         }
-        val dedupKey = explainGatedRules(program.dedupKeyRules, RuleKind.DEDUP_KEY, { evaluate(it, frame) }, ::normalizeDedupKey, traces)
-        val dedupUnit = explainGatedRules(program.dedupUnitRules, RuleKind.DEDUP_UNIT, { evaluate(it, frame) }, ::normalizeDedupKey, traces)
-        val dedupSticky = explainGatedRules(
+        val (dedupKey, _) = explainGatedRules(program.dedupKeyRules, RuleKind.DEDUP_KEY, { evaluate(it, frame) }, ::normalizeDedupKey, traces)
+        val (dedupUnit, _) = explainGatedRules(program.dedupUnitRules, RuleKind.DEDUP_UNIT, { evaluate(it, frame) }, ::normalizeDedupKey, traces)
+        val (dedupStickyRaw, dedupStickyDwell) = explainGatedRules(
             program.dedupStickyRules,
             RuleKind.DEDUP_STICKY,
             { evaluate(it, frame) },
             ::normalizeDedupSticky,
             traces,
-        ) as Double?
+        )
+        val dedupSticky = dedupStickyRaw as Double?
+        val unitScoreValue = if (frame.clusterUnitItems != null) {
+            explainGatedRules(
+                program.unitScoreRules,
+                RuleKind.UNIT_SCORE,
+                { evaluate(it, frame) },
+                ::normalizeUnitScore,
+                traces,
+            ).first as Double?
+        } else {
+            program.unitScoreRules.forEach { rule ->
+                traces += RuleTrace(rule.id, rule.description, RuleKind.UNIT_SCORE, null, null, null, false, false)
+            }
+            null
+        }
         for (rule in program.candidateRules) {
             val rawHeld = Values.isTruthy(evaluate(rule.rawExpression, frame))
             val passed = Values.isTruthy(evaluate(rule.expression, frame))
@@ -849,6 +1007,8 @@ public class Rules internal constructor(internal val program: Program) {
             dedupKey = dedupKey,
             dedupUnit = dedupUnit,
             dedupSticky = dedupSticky,
+            dedupStickyDwell = dedupStickyDwell,
+            unitScore = unitScoreValue,
         )
     }
 
@@ -867,7 +1027,7 @@ public class Rules internal constructor(internal val program: Program) {
         labelDependsOn(variable) ||
         program.keepRules.any { variable in it.expression.hostVariables } ||
         program.dedupRules.any { variable in it.expression.hostVariables } ||
-        (program.dedupKeyRules + program.dedupUnitRules + program.dedupStickyRules).any {
+        (program.dedupKeyRules + program.dedupUnitRules + program.dedupStickyRules + program.unitScoreRules).any {
             variable in it.expression.hostVariables || it.gate?.let { gate -> variable in gate.hostVariables } == true
         }
 
@@ -880,7 +1040,7 @@ public class Rules internal constructor(internal val program: Program) {
             val gate = old.gate?.let(specializer::specialize)
             val expression = specializer.specialize(old.expression)
             val raw = if (old.rawExpression === old.expression) expression else specializer.specialize(old.rawExpression)
-            return DedupKeyRule(gate, expression, old.id, old.description, raw)
+            return DedupKeyRule(gate, expression, old.id, old.description, raw, old.dwell)
         }
         val bindings = program.bindings.map { old ->
             val expression = specializer.specialize(old.expression)
@@ -909,6 +1069,7 @@ public class Rules internal constructor(internal val program: Program) {
         val dedupKeyRules = program.dedupKeyRules.map(::specializeGated)
         val dedupUnitRules = program.dedupUnitRules.map(::specializeGated)
         val dedupStickyRules = program.dedupStickyRules.map(::specializeGated)
+        val unitScoreRules = program.unitScoreRules.map(::specializeGated)
         val candidateRules = program.candidateRules.map { old ->
             val expression = specializer.specialize(old.expression)
             val raw = if (old.rawExpression === old.expression) expression else specializer.specialize(old.rawExpression)
@@ -924,7 +1085,7 @@ public class Rules internal constructor(internal val program: Program) {
             hideRules.forEach { addAll(it.expression.hostVariables) }
             keepRules.forEach { addAll(it.expression.hostVariables) }
             dedupRules.forEach { addAll(it.expression.hostVariables) }
-            (dedupKeyRules + dedupUnitRules + dedupStickyRules).forEach {
+            (dedupKeyRules + dedupUnitRules + dedupStickyRules + unitScoreRules).forEach {
                 it.gate?.let { gate -> addAll(gate.hostVariables) }
                 addAll(it.expression.hostVariables)
             }
@@ -941,16 +1102,20 @@ public class Rules internal constructor(internal val program: Program) {
                 candidateRules = candidateRules,
                 labelRules = labelRules,
                 variables = variables,
-                directives = PolicyDirectives(keepRules, dedupRules, dedupKeyRules, dedupUnitRules, dedupStickyRules),
+                directives = PolicyDirectives(keepRules, dedupRules, dedupKeyRules, dedupUnitRules, dedupStickyRules, unitScoreRules),
             ),
         )
     }
 
     internal fun evaluate(node: ExprNode, frame: EvaluationFrame): Any? {
-        if (frame.hasMemoized(node.id)) return frame.memoized(node.id)
+        val canMemoize = node.nodeMeta().lambdaMask == 0
+        if (canMemoize && frame.hasMemoized(node.id)) return frame.memoized(node.id)
         val result = when (node) {
             is LiteralNode -> node.value
             is VariableNode -> frame.value(program.variableSlots[node.name]!!)
+            is LambdaFieldNode -> evaluateLambdaField(this, node, frame)
+            is ViewNode -> evaluateView(this, node, frame)
+            is AggregateNode -> evaluateAggregate(this, node, frame)
             is BindingNode -> evaluate(node.expression, frame)
             is UnaryNode -> when (node.operator) {
                 "!" -> !Values.isTruthy(evaluate(node.child, frame))
@@ -966,7 +1131,7 @@ public class Rules internal constructor(internal val program: Program) {
             is ArrayNode -> node.items.map { evaluate(it, frame) }
             is CallNode -> evaluateCall(node, frame)
         }
-        frame.memoize(node.id, result)
+        if (canMemoize) frame.memoize(node.id, result)
         return result
     }
 
@@ -1073,6 +1238,27 @@ internal fun evaluateTextCall(node: CallNode, arguments: List<Any?>, frame: Eval
             Values.call(MATCHES, arguments)
         }
     }
+    EXTRACT -> {
+        val regex = node.regex
+        if (regex != null) {
+            val value = arguments.getOrNull(0) as? String ?: return null
+            val match = regex.find(value) ?: return null
+            match.groups.drop(1).firstOrNull { it != null }?.value ?: match.value
+        } else {
+            Values.call(EXTRACT, arguments)
+        }
+    }
+    EXTRACT_NUM -> {
+        val regex = node.regex
+        if (regex != null) {
+            val value = arguments.getOrNull(0) as? String ?: return null
+            val match = regex.find(value) ?: return null
+            val captured = match.groups.drop(1).firstOrNull { it != null }?.value ?: match.value
+            captured.trim().toDoubleOrNull()?.takeUnless { it.isNaN() || it.isInfinite() }
+        } else {
+            Values.call(EXTRACT_NUM, arguments)
+        }
+    }
     else -> Values.call(node.name, arguments)
 }
 
@@ -1120,8 +1306,22 @@ private class Specializer(
         is VariableNode -> if (constants.containsKey(node.name)) {
             factory.literal(constants[node.name])
         } else {
-            factory.variable(node.name)
+            factory.variable(node.name, node.type)
         }
+        is LambdaFieldNode -> if (node.variableName != SCORE_PSEUDO_VAR && constants.containsKey(node.variableName)) {
+            factory.literal(constants[node.variableName])
+        } else {
+            factory.lambdaField(node.paramName, node.depth, node.variableName, node.type)
+        }
+        is ViewNode -> factory.view(node.kind, node.argument?.let(::specialize))
+        is AggregateNode -> factory.aggregate(
+            name = node.name,
+            view = specialize(node.view) as ViewNode,
+            paramName = node.paramName,
+            lambdaDepth = node.lambdaDepth,
+            body = node.body?.let(::specialize),
+            type = node.type,
+        )
         is BindingNode -> bindingMap[node.id] ?: throw IllegalStateException("Unresolved let binding")
         is UnaryNode -> factory.unary(node.operator, specialize(node.child))
         is BinaryNode -> factory.binary(node.operator, specialize(node.left), specialize(node.right))
@@ -1131,23 +1331,102 @@ private class Specializer(
     }
 }
 
+internal class NodeMeta(
+    val hostVariables: Set<String>,
+    val outerHostVariables: Set<String>,
+    val lambdaMask: Int,
+    val usesViews: Boolean,
+    val usesClusterViews: Boolean,
+)
+
 // Nodes are hash-consed per Program, so a memo keyed by identity turns the
 // fan-out let DAG into a linear walk; without it, each query re-derives the
 // referenced bindings' subtrees (exponential on chained fan-out rules).
-private val hostVariableCache = Collections.synchronizedMap(
-    WeakHashMap<ExprNode, Set<String>>(),
+private val nodeMetaCache = Collections.synchronizedMap(
+    WeakHashMap<ExprNode, NodeMeta>(),
 )
 
-internal val ExprNode.hostVariables: Set<String>
-    get() = hostVariableCache[this] ?: computeHostVariables().also { hostVariableCache[this] = it }
+internal fun ExprNode.nodeMeta(): NodeMeta = nodeMetaCache[this] ?: computeNodeMeta().also { nodeMetaCache[this] = it }
 
-private fun ExprNode.computeHostVariables(): Set<String> = when (this) {
-    is LiteralNode -> emptySet()
-    is VariableNode -> setOf(name)
-    is BindingNode -> expression.hostVariables
-    is UnaryNode -> child.hostVariables
-    is BinaryNode -> left.hostVariables + right.hostVariables
-    is TernaryNode -> condition.hostVariables + thenBranch.hostVariables + elseBranch.hostVariables
-    is ArrayNode -> items.flatMapTo(mutableSetOf()) { it.hostVariables }
-    is CallNode -> arguments.flatMapTo(mutableSetOf()) { it.hostVariables }
+internal val ExprNode.hostVariables: Set<String>
+    get() = nodeMeta().hostVariables
+
+private fun ExprNode.computeNodeMeta(): NodeMeta = when (this) {
+    is LiteralNode -> NodeMeta(emptySet(), emptySet(), 0, usesViews = false, usesClusterViews = false)
+    is VariableNode -> NodeMeta(setOf(name), setOf(name), 0, usesViews = false, usesClusterViews = false)
+    is LambdaFieldNode -> NodeMeta(
+        hostVariables = if (variableName == SCORE_PSEUDO_VAR) emptySet() else setOf(variableName),
+        outerHostVariables = emptySet(),
+        lambdaMask = 1 shl depth,
+        usesViews = false,
+        usesClusterViews = variableName == SCORE_PSEUDO_VAR,
+    )
+    is ViewNode -> {
+        val argMeta = argument?.nodeMeta()
+        val isCluster = kind == ViewKind.UNIT || kind == ViewKind.SLOT || argMeta?.usesClusterViews == true
+        NodeMeta(
+            hostVariables = argMeta?.hostVariables ?: emptySet(),
+            outerHostVariables = argMeta?.outerHostVariables ?: emptySet(),
+            lambdaMask = argMeta?.lambdaMask ?: 0,
+            usesViews = true,
+            usesClusterViews = isCluster,
+        )
+    }
+    is AggregateNode -> {
+        val viewMeta = view.nodeMeta()
+        val bodyMeta = body?.nodeMeta()
+        val boundBit = if (paramName != null) (1 shl lambdaDepth).inv() else -1
+        NodeMeta(
+            hostVariables = viewMeta.hostVariables + (bodyMeta?.hostVariables ?: emptySet()),
+            outerHostVariables = viewMeta.outerHostVariables + (bodyMeta?.outerHostVariables ?: emptySet()),
+            lambdaMask = viewMeta.lambdaMask or ((bodyMeta?.lambdaMask ?: 0) and boundBit),
+            usesViews = true,
+            usesClusterViews = viewMeta.usesClusterViews || bodyMeta?.usesClusterViews == true,
+        )
+    }
+    is BindingNode -> expression.nodeMeta()
+    is UnaryNode -> child.nodeMeta()
+    is BinaryNode -> {
+        val l = left.nodeMeta()
+        val r = right.nodeMeta()
+        NodeMeta(
+            hostVariables = l.hostVariables + r.hostVariables,
+            outerHostVariables = l.outerHostVariables + r.outerHostVariables,
+            lambdaMask = l.lambdaMask or r.lambdaMask,
+            usesViews = l.usesViews || r.usesViews,
+            usesClusterViews = l.usesClusterViews || r.usesClusterViews,
+        )
+    }
+    is TernaryNode -> {
+        val c = condition.nodeMeta()
+        val t = thenBranch.nodeMeta()
+        val e = elseBranch.nodeMeta()
+        NodeMeta(
+            hostVariables = c.hostVariables + t.hostVariables + e.hostVariables,
+            outerHostVariables = c.outerHostVariables + t.outerHostVariables + e.outerHostVariables,
+            lambdaMask = c.lambdaMask or t.lambdaMask or e.lambdaMask,
+            usesViews = c.usesViews || t.usesViews || e.usesViews,
+            usesClusterViews = c.usesClusterViews || t.usesClusterViews || e.usesClusterViews,
+        )
+    }
+    is ArrayNode -> combineNodeMeta(items)
+    is CallNode -> combineNodeMeta(arguments)
+}
+
+private fun combineNodeMeta(children: List<ExprNode>): NodeMeta {
+    if (children.isEmpty()) return NodeMeta(emptySet(), emptySet(), 0, usesViews = false, usesClusterViews = false)
+    val hostVars = mutableSetOf<String>()
+    val outerHostVars = mutableSetOf<String>()
+    var mask = 0
+    var views = false
+    var clusterViews = false
+    children.forEach { child ->
+        val meta = child.nodeMeta()
+        hostVars.addAll(meta.hostVariables)
+        outerHostVars.addAll(meta.outerHostVariables)
+        mask = mask or meta.lambdaMask
+        if (meta.usesViews) views = true
+        if (meta.usesClusterViews) clusterViews = true
+    }
+    return NodeMeta(hostVars, outerHostVars, mask, views, clusterViews)
 }
