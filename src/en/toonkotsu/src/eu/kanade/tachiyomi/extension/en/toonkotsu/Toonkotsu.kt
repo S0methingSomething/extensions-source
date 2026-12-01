@@ -15,7 +15,6 @@ import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.lib.chapterpolicy.ChapterAdapter
 import keiyoushi.lib.chapterpolicy.ChapterPolicy
@@ -33,7 +32,9 @@ import keiyoushi.lib.selexpr.SelExprException
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.post
+import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.aesCtr
 import keiyoushi.utils.aesDecrypt
 import keiyoushi.utils.getPreferencesLazy
@@ -53,7 +54,12 @@ import okhttp3.OkHttpClient
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.asResponseBody
 import okio.buffer
+import kotlin.math.ceil
 import kotlin.time.Clock
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
 
 @Source
 abstract class Toonkotsu :
@@ -78,6 +84,7 @@ abstract class Toonkotsu :
     override val supportsRelatedMangas = true
 
     override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = addInterceptor(::decryptImage)
+        .rateLimit(1, 2.seconds) { it.pathSegments.take(3) == listOf("api", "manga", "chapter") }
 
     override suspend fun getPopularManga(page: Int): MangasPage = browse(page, "popular")
 
@@ -226,8 +233,8 @@ abstract class Toonkotsu :
     ): List<SChapter> {
         val allUploads = data.chapters.flatMap { it.withAlts() }
         // The site splits rows by volume when 3+ chapter numbers span several volumes
-        val byVolume = allUploads.filter { it.n != null && it.numericVolume != null }
-            .groupBy({ it.n }, { it.numericVolume })
+        val byVolume = allUploads.filter { it.number != null && it.numericVolume != null }
+            .groupBy({ it.number }, { it.numericVolume })
             .count { (_, volumes) -> volumes.distinct().size > 1 } >= 3
         val mode = preferences.getString(PREF_CHAPTER_LIST, ONE_PER_GROUP)!!
         val sourceRank: (ChapterDto) -> Int? = { upload ->
@@ -277,7 +284,7 @@ abstract class Toonkotsu :
                     scoreOf = { if (rules == null) 0.0 else report.scores.getValue(it) },
                     groupOf = { it.groupName },
                     marginOf = { stickyMargins[it] },
-                    orderKeyOf = { it.n },
+                    orderKeyOf = { it.number },
                 )
             } else {
                 null
@@ -305,7 +312,7 @@ abstract class Toonkotsu :
                     filterOnePerChapter(visibleUploads, picks, { it.row(byVolume, byGroup = false) }, winnerComparator)
                 }
                 else -> {
-                    filterCopies(visibleUploads, picks, { it.row(byVolume, byGroup = false) }, { it.mb }, { upload, kept -> upload.isCopyOf(kept) })
+                    filterCopies(visibleUploads, picks, { it.row(byVolume, byGroup = false) }, { it.sizeMb }, { upload, kept -> upload.isCopyOf(kept) })
                 }
             }
         }
@@ -329,7 +336,7 @@ abstract class Toonkotsu :
         groupRank: (ChapterDto) -> Int?,
     ): ChapterAdapter<ChapterDto> = ChapterAdapter(
         id = { it.id.toString() },
-        number = { it.n },
+        number = { it.number },
         volume = { it.numericVolume?.toString() },
         group = { it.groupName },
         pages = { it.pageCount },
@@ -343,16 +350,16 @@ abstract class Toonkotsu :
             bind("partial", upload.partial)
             bind("isAlt", upload.parentId != null)
             bind("isVolume", false)
-            bind("size", upload.mb)
+            bind("size", upload.sizeMb)
             bind("pages", upload.pageCount)
             bind("width", upload.pixelWidth)
-            bind("number", upload.n)
+            bind("number", upload.number)
             bind("volume", upload.numericVolume)
             bind("chapter", upload.chapterLabel)
             bind("sourceRank", sourceRank(upload))
             bind("groupRank", groupRank(upload))
         },
-        sizeMb = { it.mb },
+        sizeMb = { it.sizeMb },
         widthPx = { it.pixelWidth },
     )
 
@@ -389,7 +396,7 @@ abstract class Toonkotsu :
         val chapterUrl = getChapterUrl(chapter)
         val id = chapterUrl.toHttpUrl().pathSegments.last()
         return fetchChapter(id, chapterUrl).chapter.pages.mapIndexed { index, page ->
-            Page(index, imageUrl = "$baseUrl${page.src}#${page.k}.${page.n}")
+            Page(index, imageUrl = "$baseUrl${page.src}#${page.key}.${page.nonce}")
         }
     }
 
@@ -400,19 +407,23 @@ abstract class Toonkotsu :
 
     private suspend fun fetchChapter(id: String, chapterUrl: String, unlocked: Boolean = false): ChapterResponse {
         val unlocksBefore = unlocks
-        val response = client.get("$baseUrl/api/manga/chapter/$id", Fetch.XHR, ensureSuccess = false)
+        val response = client.get("$baseUrl/api/manga/chapter/$id", Fetch.XHR.from(chapterUrl), ensureSuccess = false)
         if (response.isSuccessful) return response.parseAs()
-        if (response.code != 429) {
+        if (response.code != 429 || response.body.contentType()?.subtype != "json") {
             response.close()
             throw HttpException(response.code)
         }
         val limit = response.parseAs<LimitDto>()
         if (unlocked || limit.code != "manga-limit" || limit.reason != "verify") {
-            throw Exception(limit.error ?: "HTTP 429")
+            val wait = limit.retryAfterSec?.takeIf { it > 0 }?.seconds
+            throw Exception(listOfNotNull(limit.error ?: "HTTP 429", wait?.let(::backIn)).joinToString(" "))
         }
         unlock(chapterUrl, unlocksBefore)
         return fetchChapter(id, chapterUrl, unlocked = true)
     }
+
+    // Site reader's "Reading Paused" countdown
+    private fun backIn(wait: Duration) = if (wait >= 1.hours) "Back in ${ceil(wait / 1.hours).toInt()} h." else "Back in ${ceil(wait / 1.minutes).toInt()} min."
 
     // Site's "Confirm you're human" reader check
     private suspend fun unlock(chapterUrl: String, unlocksBefore: Int) = unlockMutex.withLock {

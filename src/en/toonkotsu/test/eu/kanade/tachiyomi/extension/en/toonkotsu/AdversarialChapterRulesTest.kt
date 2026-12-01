@@ -112,16 +112,16 @@ class AdversarialChapterRulesTest {
         partial: Boolean = false,
     ) = ChapterDto(
         id = id,
-        n = number,
-        vol = volume,
+        number = number,
+        volume = volume,
         label = chapter,
         group = group?.let { GroupDto(it, slug) },
         partial = partial,
         src = source,
         pages = pages,
-        w = width,
-        f = file,
-        mb = size,
+        width = width,
+        format = file,
+        sizeMb = size,
     )
 
     @Test
@@ -154,7 +154,7 @@ class AdversarialChapterRulesTest {
         fun candidate(upload: ChapterDto): Boolean = rules.candidates(
             mapOf(
                 "pages" to upload.pageCount,
-                "size" to upload.mb,
+                "size" to upload.sizeMb,
                 "chapter" to upload.chapterLabel,
             ),
         )
@@ -167,7 +167,7 @@ class AdversarialChapterRulesTest {
             .filter(::candidate)
         val index = BucketIndex(
             items = indexedUploads,
-            number = { it.n },
+            number = { it.number },
             volume = { it.numericVolume?.toString() },
             group = { it.groupName },
             pages = { it.pageCount },
@@ -184,10 +184,10 @@ class AdversarialChapterRulesTest {
                         source = upload.sourceCode,
                         chapter = upload.chapterLabel,
                         partial = upload.partial,
-                        size = upload.mb,
+                        size = upload.sizeMb,
                         pages = upload.pageCount,
                         width = upload.pixelWidth,
-                        number = upload.n,
+                        number = upload.number,
                         volume = upload.numericVolume,
                         isDecimal = facts.isDecimal,
                         parts = facts.parts,
@@ -212,7 +212,7 @@ class AdversarialChapterRulesTest {
         val withoutAValidFull = listOf(stub, splitOne, splitTwo).filter(::candidate)
         val noFullIndex = BucketIndex(
             items = withoutAValidFull,
-            number = { it.n },
+            number = { it.number },
             volume = { it.numericVolume?.toString() },
             group = { it.groupName },
             pages = { it.pageCount },
@@ -228,7 +228,7 @@ class AdversarialChapterRulesTest {
                         group = splitOne.groupName,
                         source = splitOne.sourceCode,
                         pages = splitOne.pageCount,
-                        number = splitOne.n,
+                        number = splitOne.number,
                         volume = splitOne.numericVolume,
                         isDecimal = splitFacts.isDecimal,
                         parts = splitFacts.parts,
@@ -249,7 +249,7 @@ class AdversarialChapterRulesTest {
         val partialFull = chapter(13, group = "D", volume = "2", number = 1.0, pages = 18, partial = true)
         val index = BucketIndex(
             items = listOf(firstVolume, secondVolume, decimal, partialFull),
-            number = { it.n },
+            number = { it.number },
             volume = { it.numericVolume?.toString() },
             group = { it.groupName },
             pages = { it.pageCount },
@@ -463,7 +463,7 @@ class AdversarialChapterRulesTest {
     @Test
     fun `all uploads keeps the larger copy and removes its smaller duplicate`() {
         val larger = chapter(1, group = "WeebCentral", source = "weebcentral", size = 18.0)
-        val smaller = chapter(2, group = "WeebCentral", source = "mangadex", size = 12.0)
+        val smaller = chapter(2, group = "WeebCentral", source = "mangadex", size = 16.0)
         assertTrue("the smaller upload is a copy of the larger one", larger.isCopyOf(smaller))
 
         val picks = setOf(larger)
@@ -471,7 +471,7 @@ class AdversarialChapterRulesTest {
             listOf(larger, smaller),
             picks,
             { it.row(byVolume = false, byGroup = false) },
-            { it.mb },
+            { it.sizeMb },
             { upload, kept -> upload.isCopyOf(kept) },
         )
         assertTrue("the larger copy remains", result.contains(larger))

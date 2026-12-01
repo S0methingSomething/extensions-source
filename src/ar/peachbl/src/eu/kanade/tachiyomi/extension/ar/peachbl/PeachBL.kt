@@ -5,13 +5,13 @@ import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.post
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.MarkdownDescription
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.firstInstanceOrNull
@@ -154,7 +154,8 @@ abstract class PeachBL : KeiSource() {
             if (images.data.code == "locked") return emptyList()
             throw Exception(images.data.message ?: images.data.code)
         }
-        return images.data.urls.mapIndexed { index, url -> Page(index, imageUrl = baseUrl + url) }
+        val base = baseUrl.toHttpUrl()
+        return images.data.urls.mapIndexed { index, url -> Page(index, imageUrl = base.resolve(url)!!.toString()) }
     }
 
     override val supportsFilterFetching = true

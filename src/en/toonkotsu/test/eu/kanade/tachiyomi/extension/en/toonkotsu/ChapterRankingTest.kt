@@ -22,7 +22,7 @@ class ChapterRankingTest {
         number: Double? = 1.0,
     ) = ChapterDto(
         id = id,
-        n = number,
+        number = number,
         label = "Chapter 1",
         group = group?.let(::GroupDto),
         partial = partial,

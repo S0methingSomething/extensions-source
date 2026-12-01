@@ -159,7 +159,12 @@ keiyoushi {
     oldIds.forEach { (langCode, oldId) ->
         source {
             lang = langCode
-            baseUrl = "https://mangadot.net"
+            baseUrl {
+                mirrors(
+                    "https://mangadot.to",
+                    "https://mangadot.net",
+                )
+            }
             id = oldId
         }
     }
@@ -176,12 +181,16 @@ keiyoushi {
     newLangs.forEach { langCode ->
         source {
             lang = langCode
-            baseUrl = "https://mangadot.net"
+            baseUrl {
+                mirrors(
+                    "https://mangadot.to",
+                    "https://mangadot.net",
+                )
+            }
         }
     }
 
     deeplink {
-        host("mangadot.net")
         path("/manga/..*")
         path("/chapter/..*")
         path("/volume/..*")
