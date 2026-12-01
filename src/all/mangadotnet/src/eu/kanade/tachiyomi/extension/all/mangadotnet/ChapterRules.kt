@@ -5,9 +5,10 @@ import eu.kanade.tachiyomi.source.model.SManga
 import keiyoushi.lib.chapterpolicy.ChapterAdapter
 import keiyoushi.lib.chapterpolicy.ChapterPolicy
 import keiyoushi.lib.chapterpolicy.ChapterSelection
+import keiyoushi.lib.chapterpolicy.ClusterStickyConfig
 import keiyoushi.lib.chapterpolicy.PolicyResult
 import keiyoushi.lib.chapterpolicy.STANDARD_CHAPTER_RULE_VARIABLES
-import keiyoushi.lib.chapterpolicy.deduplicateByKey
+import keiyoushi.lib.chapterpolicy.deduplicateClusters
 import keiyoushi.lib.chapterpolicy.formatChapterLabels
 import keiyoushi.lib.selexpr.Rules
 import keiyoushi.lib.selexpr.VariableType
@@ -169,7 +170,18 @@ private fun finalizeChapters(
                 .takeIf { it != 0 }
                 ?: ChapterSelection.compareNullableRanks(groupRank(l), groupRank(r))
         }
-        deduplicateByKey(
+        val stickyMargins = report.dedupStickyMargins
+        val stickyConfig = if (stickyMargins != null) {
+            ClusterStickyConfig<MangaDotUpload>(
+                scoreOf = { report.scores.getValue(it) },
+                groupOf = { it.groupExpressionValue },
+                marginOf = { stickyMargins[it] },
+                orderKeyOf = { it.number?.toCleanDouble() },
+            )
+        } else {
+            null
+        }
+        deduplicateClusters(
             items = report.visible,
             keyOf = { upload ->
                 if (upload in policyDedupKeys) {
@@ -179,6 +191,8 @@ private fun finalizeChapters(
                 }
             },
             winnerComparator = winnerComparator,
+            unitOf = { upload -> report.dedupUnits?.get(upload) },
+            sticky = stickyConfig,
         )
     } else {
         report.visible

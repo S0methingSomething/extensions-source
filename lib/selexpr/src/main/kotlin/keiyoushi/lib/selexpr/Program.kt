@@ -481,6 +481,8 @@ internal class PolicyDirectives(
     val keepRules: List<KeepRule> = emptyList(),
     val dedupRules: List<DedupRule> = emptyList(),
     val dedupKeyRules: List<DedupKeyRule> = emptyList(),
+    val dedupUnitRules: List<DedupKeyRule> = emptyList(),
+    val dedupStickyRules: List<DedupKeyRule> = emptyList(),
 )
 
 internal class Program(
@@ -496,6 +498,8 @@ internal class Program(
     val keepRules: List<KeepRule> get() = directives.keepRules
     val dedupRules: List<DedupRule> get() = directives.dedupRules
     val dedupKeyRules: List<DedupKeyRule> get() = directives.dedupKeyRules
+    val dedupUnitRules: List<DedupKeyRule> get() = directives.dedupUnitRules
+    val dedupStickyRules: List<DedupKeyRule> get() = directives.dedupStickyRules
     val nodeCount: Int get() = factory.nodeCount
     val matcherCount: Int get() = factory.matcherCount()
     val variableNames: Array<String> = variables.sorted().toTypedArray()
@@ -633,6 +637,12 @@ public class Rules internal constructor(internal val program: Program) {
     /** True when any `dedupKey:` rule is compiled into this policy. */
     public val hasDedupKeyRules: Boolean get() = program.dedupKeyRules.isNotEmpty()
 
+    /** True when any `dedupUnit:` rule is compiled into this policy. */
+    public val hasDedupUnitRules: Boolean get() = program.dedupUnitRules.isNotEmpty()
+
+    /** True when any `dedupSticky:` rule is compiled into this policy. */
+    public val hasDedupStickyRules: Boolean get() = program.dedupStickyRules.isNotEmpty()
+
     /** True when policy-driven deduplication (`dedup:` or `dedupKey:`) is configured. */
     public val hasDedupPolicy: Boolean get() = hasDedupRules || hasDedupKeyRules
 
@@ -723,15 +733,11 @@ public class Rules internal constructor(internal val program: Program) {
     }
 
     /** Evaluates the last active `dedupKey:` rule for the frame, or returns null. */
-    public fun dedupKey(frame: EvaluationFrame): Any? {
-        var result: Any? = null
-        for (rule in program.dedupKeyRules) {
-            if (rule.gate == null || Values.isTruthy(evaluate(rule.gate, frame))) {
-                result = normalizeDedupKey(evaluate(rule.expression, frame))
-            }
-        }
-        return result
-    }
+    public fun dedupKey(frame: EvaluationFrame): Any? = evaluateGatedKeyRules(
+        rules = program.dedupKeyRules,
+        evaluate = { evaluate(it, frame) },
+        normalize = ::normalizeDedupKey,
+    )
 
     /** True when all candidate rules match the bindings. */
     public fun candidates(bindings: Map<String, Any?>): Boolean {
@@ -783,7 +789,6 @@ public class Rules internal constructor(internal val program: Program) {
         var rawHidden = false
         var kept = false
         var dedupMatched = false
-        var dedupKey: Any? = null
         var candidate = true
         val matched = mutableListOf<String>()
 
@@ -805,13 +810,15 @@ public class Rules internal constructor(internal val program: Program) {
             if (fired) dedupMatched = true
             traces += RuleTrace(rule.id, rule.description, RuleKind.DEDUP, null, null, null, fired, rawHeld && !fired)
         }
-        for (rule in program.dedupKeyRules) {
-            val rawValue = normalizeDedupKey(evaluate(rule.rawExpression, frame))
-            val active = rule.gate == null || Values.isTruthy(evaluate(rule.gate, frame))
-            val activeValue = if (active) normalizeDedupKey(evaluate(rule.expression, frame)) else null
-            if (active) dedupKey = activeValue
-            traces += RuleTrace(rule.id, rule.description, RuleKind.DEDUP_KEY, null, null, null, active && activeValue != null, !active && rawValue != null)
-        }
+        val dedupKey = explainGatedRules(program.dedupKeyRules, RuleKind.DEDUP_KEY, { evaluate(it, frame) }, ::normalizeDedupKey, traces)
+        val dedupUnit = explainGatedRules(program.dedupUnitRules, RuleKind.DEDUP_UNIT, { evaluate(it, frame) }, ::normalizeDedupKey, traces)
+        val dedupSticky = explainGatedRules(
+            program.dedupStickyRules,
+            RuleKind.DEDUP_STICKY,
+            { evaluate(it, frame) },
+            ::normalizeDedupSticky,
+            traces,
+        ) as Double?
         for (rule in program.candidateRules) {
             val rawHeld = Values.isTruthy(evaluate(rule.rawExpression, frame))
             val passed = Values.isTruthy(evaluate(rule.expression, frame))
@@ -840,6 +847,8 @@ public class Rules internal constructor(internal val program: Program) {
             kept = kept,
             dedup = dedup,
             dedupKey = dedupKey,
+            dedupUnit = dedupUnit,
+            dedupSticky = dedupSticky,
         )
     }
 
@@ -858,7 +867,7 @@ public class Rules internal constructor(internal val program: Program) {
         labelDependsOn(variable) ||
         program.keepRules.any { variable in it.expression.hostVariables } ||
         program.dedupRules.any { variable in it.expression.hostVariables } ||
-        program.dedupKeyRules.any {
+        (program.dedupKeyRules + program.dedupUnitRules + program.dedupStickyRules).any {
             variable in it.expression.hostVariables || it.gate?.let { gate -> variable in gate.hostVariables } == true
         }
 
@@ -867,6 +876,12 @@ public class Rules internal constructor(internal val program: Program) {
         val factory = NodeFactory()
         val bindingMap = HashMap<Int, BindingNode>()
         val specializer = Specializer(factory, constants, bindingMap)
+        fun specializeGated(old: DedupKeyRule): DedupKeyRule {
+            val gate = old.gate?.let(specializer::specialize)
+            val expression = specializer.specialize(old.expression)
+            val raw = if (old.rawExpression === old.expression) expression else specializer.specialize(old.rawExpression)
+            return DedupKeyRule(gate, expression, old.id, old.description, raw)
+        }
         val bindings = program.bindings.map { old ->
             val expression = specializer.specialize(old.expression)
             factory.binding(expression).also { bindingMap[old.id] = it }
@@ -891,12 +906,9 @@ public class Rules internal constructor(internal val program: Program) {
             val raw = if (old.rawExpression === old.expression) expression else specializer.specialize(old.rawExpression)
             DedupRule(expression, old.id, old.description, raw)
         }
-        val dedupKeyRules = program.dedupKeyRules.map { old ->
-            val gate = old.gate?.let(specializer::specialize)
-            val expression = specializer.specialize(old.expression)
-            val raw = if (old.rawExpression === old.expression) expression else specializer.specialize(old.rawExpression)
-            DedupKeyRule(gate, expression, old.id, old.description, raw)
-        }
+        val dedupKeyRules = program.dedupKeyRules.map(::specializeGated)
+        val dedupUnitRules = program.dedupUnitRules.map(::specializeGated)
+        val dedupStickyRules = program.dedupStickyRules.map(::specializeGated)
         val candidateRules = program.candidateRules.map { old ->
             val expression = specializer.specialize(old.expression)
             val raw = if (old.rawExpression === old.expression) expression else specializer.specialize(old.rawExpression)
@@ -912,7 +924,7 @@ public class Rules internal constructor(internal val program: Program) {
             hideRules.forEach { addAll(it.expression.hostVariables) }
             keepRules.forEach { addAll(it.expression.hostVariables) }
             dedupRules.forEach { addAll(it.expression.hostVariables) }
-            dedupKeyRules.forEach {
+            (dedupKeyRules + dedupUnitRules + dedupStickyRules).forEach {
                 it.gate?.let { gate -> addAll(gate.hostVariables) }
                 addAll(it.expression.hostVariables)
             }
@@ -929,12 +941,12 @@ public class Rules internal constructor(internal val program: Program) {
                 candidateRules = candidateRules,
                 labelRules = labelRules,
                 variables = variables,
-                directives = PolicyDirectives(keepRules, dedupRules, dedupKeyRules),
+                directives = PolicyDirectives(keepRules, dedupRules, dedupKeyRules, dedupUnitRules, dedupStickyRules),
             ),
         )
     }
 
-    private fun evaluate(node: ExprNode, frame: EvaluationFrame): Any? {
+    internal fun evaluate(node: ExprNode, frame: EvaluationFrame): Any? {
         if (frame.hasMemoized(node.id)) return frame.memoized(node.id)
         val result = when (node) {
             is LiteralNode -> node.value

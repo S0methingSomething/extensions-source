@@ -1067,4 +1067,75 @@ class SelExprTest {
         assertEquals(0.0, keyOnly.dedupKey(mapOf("isVolume" to false, "number" to -0.0)))
         assertFalse(keyOnly.dedups(mapOf("isVolume" to true, "number" to 1.0)))
     }
+
+    @Test
+    fun `dedupUnit and dedupSticky directives support when allow explain specialize and typed errors`() {
+        val schema = mapOf(
+            "group" to VariableType.STRING,
+            "isVolume" to VariableType.BOOLEAN,
+            "number" to VariableType.NUMBER,
+            "seriesSlug" to VariableType.STRING,
+            "bucketDecimalPagesSum" to VariableType.NUMBER,
+        )
+
+        assertThrows(SelExprException::class.java) {
+            SelExpr.compile("candidate: bucketDecimalPagesSum > 0", schema)
+        }
+        assertThrows(SelExprException::class.java) {
+            SelExpr.compile("dedupUnit: isVolume", schema)
+        }
+        assertThrows(SelExprException::class.java) {
+            SelExpr.compile("dedupSticky: isVolume", schema)
+        }
+
+        val rules = SelExpr.compile(
+            """
+            dedup('std'): not isVolume
+            dedupKey: floor(number)
+            dedupUnit('split-unit'): isVolume ? null : group
+            dedupSticky('sticky') 'default margin': 100
+            when seriesSlug == 'fast-switch' {
+                allow 'sticky': true
+                dedupSticky('tight'): bucketDecimalPagesSum > 0 ? 25 : -10
+            }
+            """.trimIndent(),
+            schema,
+        )
+
+        assertTrue(rules.hasDedupUnitRules)
+        assertTrue(rules.hasDedupStickyRules)
+        assertTrue(rules.policyDependsOn("bucketDecimalPagesSum"))
+
+        val baseBindings = mapOf(
+            "group" to "Flame",
+            "isVolume" to false,
+            "number" to 10.1,
+            "seriesSlug" to "normal",
+            "bucketDecimalPagesSum" to 0,
+        )
+        assertEquals("Flame", rules.dedupUnit(baseBindings))
+        assertEquals(100.0, rules.dedupSticky(baseBindings))
+
+        val explainBase = rules.explain(baseBindings)
+        assertEquals("Flame", explainBase.dedupUnit)
+        assertEquals(100.0, explainBase.dedupSticky)
+        assertTrue(explainBase.rules.any { it.kind == RuleKind.DEDUP_UNIT && it.fired })
+        assertTrue(explainBase.rules.any { it.kind == RuleKind.DEDUP_STICKY && it.fired })
+
+        val specialized = rules.specialize(mapOf("seriesSlug" to "fast-switch"))
+        val posFrame = specialized.newFrame()
+        posFrame.set("group", "Flame")
+        posFrame.set("isVolume", false)
+        posFrame.set("number", 10.1)
+        posFrame.set("bucketDecimalPagesSum", 12)
+        assertEquals(25.0, specialized.dedupSticky(posFrame))
+
+        // Negative margin clamps to 0.0 (disables sticking even against positive margins); null yields null.
+        posFrame.set("bucketDecimalPagesSum", 0)
+        assertEquals(0.0, specialized.dedupSticky(posFrame))
+
+        val nullRules = SelExpr.compile("dedupSticky: isVolume ? null : 50", schema)
+        assertNull(nullRules.dedupSticky(mapOf("isVolume" to true)))
+        assertEquals(50.0, nullRules.dedupSticky(mapOf("isVolume" to false)))
+    }
 }

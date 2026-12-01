@@ -94,3 +94,23 @@ public fun Rules.dedups(bindings: Map<String, Any?>): Boolean = dedups(bindFrame
 
 /** Evaluates the active `dedupKey:` rule for [bindings], or returns null. */
 public fun Rules.dedupKey(bindings: Map<String, Any?>): Any? = dedupKey(bindFrame(bindings))
+
+/** Evaluates the active `dedupUnit:` rule for [frame], or returns null. */
+public fun Rules.dedupUnit(frame: EvaluationFrame): Any? = evaluateGatedKeyRules(
+    rules = program.dedupUnitRules,
+    evaluate = { evaluate(it, frame) },
+    normalize = ::normalizeDedupKey,
+)
+
+/** Evaluates the active `dedupUnit:` rule for [bindings], or returns null. */
+public fun Rules.dedupUnit(bindings: Map<String, Any?>): Any? = dedupUnit(bindFrame(bindings))
+
+/** Evaluates the active `dedupSticky:` score margin for [frame], or returns null. */
+public fun Rules.dedupSticky(frame: EvaluationFrame): Double? = evaluateGatedKeyRules(
+    rules = program.dedupStickyRules,
+    evaluate = { evaluate(it, frame) },
+    normalize = ::normalizeDedupSticky,
+) as Double?
+
+/** Evaluates the active `dedupSticky:` score margin for [bindings], or returns null. */
+public fun Rules.dedupSticky(bindings: Map<String, Any?>): Double? = dedupSticky(bindFrame(bindings))

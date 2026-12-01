@@ -409,4 +409,107 @@ class ChapterPolicyTest {
         assertTrue(ungrouped in merged)
         assertEquals(input.size - 1, merged.size)
     }
+
+    @Test
+    fun `dedupUnit dedupSticky and bucketDecimalPagesSum work across parallel slices and deduplicateClusters`() = runTest {
+        data class Upload(
+            val id: String,
+            val number: Double,
+            val group: String,
+            val pages: Int,
+            val scoreOverride: Double? = null,
+        )
+
+        val rules = SelExpr.compile(
+            """
+            dedup: number >= 0
+            dedupKey: floor(number)
+            dedupUnit: frac(number) > 0 ? group : null
+            dedupSticky: 100
+            score: (group == 'A' ? 500 : 400) + (bucketDecimalPagesSum > 0 ? 1 : 0)
+            """.trimIndent(),
+            STANDARD_CHAPTER_RULE_VARIABLES,
+        )
+        val policy = ChapterPolicy(
+            variables = STANDARD_CHAPTER_RULE_VARIABLES,
+            adapter = ChapterAdapter<Upload>(
+                id = { it.id },
+                number = { it.number },
+                volume = { null },
+                group = { it.group },
+                pages = { it.pages },
+                isPartial = { false },
+                uploadedAtMillis = { null },
+                bindFields = { item, bind ->
+                    bind("number", item.number)
+                    bind("group", item.group)
+                    bind("pages", item.pages)
+                },
+            ),
+        )
+
+        val bulk = (20..90).map { Upload("b-$it", it.toDouble(), "A", 20) }
+        val dec1 = Upload("d1", 10.1, "A", 10)
+        val dec2 = Upload("d2", 10.2, "B", 12)
+        val syncResult = policy.evaluate(bulk + listOf(dec1, dec2), rules, now)
+        val asyncResult = policy.evaluateAsync(bulk + listOf(dec1, dec2), rules, now)
+
+        assertEquals(syncResult.dedupUnits, asyncResult.dedupUnits)
+        assertEquals(syncResult.dedupStickyMargins, asyncResult.dedupStickyMargins)
+        assertEquals("A", asyncResult.dedupUnits?.get(dec1))
+        assertNull(asyncResult.dedupUnits?.get(bulk.first()))
+        assertEquals(100.0, asyncResult.dedupStickyMargins?.get(dec1))
+        // bucketDecimalPagesSum = 10 + 12 = 22 > 0 -> +1 on slot 10 items.
+        assertEquals(501.0, asyncResult.scores.getValue(dec1), 1e-6)
+
+        // Unit tests for deduplicateClusters: atomic split clusters + weakest-link + sticky hysteresis.
+        val ch10A1 = Upload("10A1", 10.1, "A", 10, 650.0)
+        val ch10A2 = Upload("10A2", 10.2, "A", 10, 650.0)
+        val ch10B1 = Upload("10B1", 10.1, "B", 7, 500.0)
+        val ch10B2 = Upload("10B2", 10.2, "B", 7, 500.0)
+        val ch10B3 = Upload("10B3", 10.3, "B", 7, 500.0) // must also be dropped when A wins slot 10!
+
+        val ch11C1 = Upload("11C1", 11.1, "C", 10, 900.0)
+        val ch11C2 = Upload("11C2", 11.2, "C", 10, 100.0) // weakest link drags C down to 100
+        val ch11D1 = Upload("11D1", 11.1, "D", 10, 400.0)
+        val ch11D2 = Upload("11D2", 11.2, "D", 10, 400.0)
+
+        val ch1A = Upload("1A", 1.0, "A", 20, 800.0)
+        val ch1B = Upload("1B", 1.0, "B", 20, 500.0)
+        val ch2A = Upload("2A", 2.0, "A", 20, 780.0)
+        val ch2B = Upload("2B", 2.0, "B", 20, 850.0) // +70 <= 100 margin -> stick to A
+        val ch3A = Upload("3A", 3.0, "A", 20, 780.0)
+        val ch3B = Upload("3B", 3.0, "B", 20, 1000.0) // +220 > 100 margin -> switch to B
+        val ch4A = Upload("4A", 4.0, "A", 20, 850.0) // +50 <= 100 margin -> stick to B
+        val ch4B = Upload("4B", 4.0, "B", 20, 800.0)
+
+        // Feed slots out of order to verify ascending orderKeyOf sorting for sticky hysteresis.
+        val all = listOf(
+            ch4A, ch4B,
+            ch10A1, ch10A2, ch10B1, ch10B2, ch10B3,
+            ch3A, ch3B,
+            ch11C1, ch11C2, ch11D1, ch11D2,
+            ch2A, ch2B,
+            ch1A, ch1B,
+        )
+        val clustered = deduplicateClusters(
+            items = all,
+            keyOf = { kotlin.math.floor(it.number) },
+            winnerComparator = Comparator { l, r ->
+                ChapterSelection.compareScoresDescending(l.scoreOverride ?: 0.0, r.scoreOverride ?: 0.0)
+            },
+            unitOf = { if (it.number % 1.0 != 0.0) it.group else null },
+            sticky = ClusterStickyConfig(
+                scoreOf = { it.scoreOverride ?: 0.0 },
+                groupOf = { it.group },
+                marginOf = { 100.0 },
+                orderKeyOf = { it.number },
+            ),
+        )
+
+        assertEquals(
+            listOf("4B", "10A1", "10A2", "3B", "11D1", "11D2", "2A", "1A"),
+            clustered.map { it.id },
+        )
+    }
 }

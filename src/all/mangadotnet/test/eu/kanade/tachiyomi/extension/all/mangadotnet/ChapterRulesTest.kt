@@ -7,6 +7,7 @@ import keiyoushi.lib.chapterpolicy.formatChapterLabels
 import keiyoushi.lib.selexpr.Rules
 import keiyoushi.lib.selexpr.SelExpr
 import keiyoushi.lib.selexpr.SelExprException
+import keiyoushi.utils.parseAs
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -604,5 +605,43 @@ class ChapterRulesTest {
         assertEquals("Bulk", asyncResult[1].scanlator)
         assertEquals("Bulk", asyncResult[2].scanlator)
         assertEquals(0.5f, asyncResult[2].chapter_number, 0f)
+    }
+
+    @Test
+    fun `atomic split clusters uncollided volume merge and sticky group hysteresis work end to end`() = runTest {
+        val rules = SelExpr.compile(
+            """
+            dedup: !isVolume and number >= 0
+            dedupKey: floor(number)
+            dedupUnit: frac(number) > 0 ? group : null
+            dedupSticky: 100
+            score: (group == 'Official' ? 950 : 0) + (group == 'GroupA' ? 800 : 0) + (group == 'GroupB' ? 750 : 0) + (group == 'GroupB' and bucketDecimalPagesSum > 0 ? 200 : 0)
+            """.trimIndent(),
+            CHAPTER_RULE_VARIABLES,
+        )
+
+        val ch1VolOfficial = upload(1f, "Official", "1-off", volume = 3f, pageCount = 20)
+        val ch1NullGroupB = upload(1f, "GroupB", "1-b", volume = null, pageCount = 20)
+        val ch2A1 = upload(2.1f, "GroupA", "2-a1", pageCount = 10) // 800
+        val ch2A2 = upload(2.2f, "GroupA", "2-a2", pageCount = 10)
+        val ch2B1 = upload(2.1f, "GroupB", "2-b1", pageCount = 7) // 750 + 200 = 950
+        val ch2B2 = upload(2.2f, "GroupB", "2-b2", pageCount = 7)
+        val ch2B3 = upload(2.3f, "GroupB", "2-b3", pageCount = 7)
+        val ch3A = upload(3f, "GroupA", "3-a", pageCount = 20) // 800
+        val ch3B = upload(3f, "GroupB", "3-b", pageCount = 20) // 750 -> gap 50 <= 100 -> sticks to GroupB!
+        val ch4A = upload(4f, "GroupA", "4-a", pageCount = 20) // only A -> active becomes GroupA (800)
+        val ch5Official = upload(5f, "Official", "5-off", pageCount = 20) // 950 -> gap 150 > 100 -> switches to Official
+        val ch5A = upload(5f, "GroupA", "5-a", pageCount = 20) // 800
+
+        val result = selectFinalChaptersAsync(
+            uploads = listOf(ch1VolOfficial, ch1NullGroupB, ch2A1, ch2A2, ch2B1, ch2B2, ch2B3, ch3A, ch3B, ch4A, ch5Official, ch5A),
+            rules = rules,
+            title = "Series",
+            preferredScanlators = emptyList(),
+            chapterFactory = ::TestChapter,
+        )
+
+        val ids = result.map { it.url.parseAs<ChapterUrl>().id }
+        assertEquals(listOf("1-off", "2-b1", "2-b2", "2-b3", "3-b", "4-a", "5-off"), ids)
     }
 }

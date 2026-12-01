@@ -26,6 +26,12 @@ public enum class RuleKind {
     /** `dedupKey:` grouping key rule. */
     DEDUP_KEY,
 
+    /** `dedupUnit:` atomic split-cluster rule. */
+    DEDUP_UNIT,
+
+    /** `dedupSticky:` sticky-group score margin rule. */
+    DEDUP_STICKY,
+
     /** `candidate:` gate rule; all of them must hold for an item to be eligible. */
     CANDIDATE,
 
@@ -76,6 +82,8 @@ public data class Explanation(
     val kept: Boolean = false,
     val dedup: Boolean = false,
     val dedupKey: Any? = null,
+    val dedupUnit: Any? = null,
+    val dedupSticky: Double? = null,
 )
 
 internal fun normalizeDedupKey(value: Any?): Any? = when (value) {
@@ -89,6 +97,44 @@ internal fun normalizeDedupKey(value: Any?): Any? = when (value) {
     }
     is List<*> -> value.map(::normalizeDedupKey)
     else -> value
+}
+
+internal fun normalizeDedupSticky(value: Any?): Double? = when (value) {
+    null -> null
+    is Number -> Values.asNumber(value).takeIf { it.isFinite() }?.let { maxOf(0.0, it) }
+    else -> throw SelExprException("Expected a numeric dedupSticky margin")
+}
+
+internal fun evaluateGatedKeyRules(
+    rules: List<DedupKeyRule>,
+    evaluate: (ExprNode) -> Any?,
+    normalize: (Any?) -> Any?,
+): Any? {
+    var result: Any? = null
+    for (rule in rules) {
+        if (rule.gate == null || Values.isTruthy(evaluate(rule.gate))) {
+            result = normalize(evaluate(rule.expression))
+        }
+    }
+    return result
+}
+
+internal fun explainGatedRules(
+    rules: List<DedupKeyRule>,
+    kind: RuleKind,
+    evaluate: (ExprNode) -> Any?,
+    normalize: (Any?) -> Any?,
+    traces: MutableList<RuleTrace>,
+): Any? {
+    var result: Any? = null
+    for (rule in rules) {
+        val rawValue = normalize(evaluate(rule.rawExpression))
+        val active = rule.gate == null || Values.isTruthy(evaluate(rule.gate))
+        val activeValue = if (active) normalize(evaluate(rule.expression)) else null
+        if (active) result = activeValue
+        traces += RuleTrace(rule.id, rule.description, kind, null, null, null, active && activeValue != null, !active && rawValue != null)
+    }
+    return result
 }
 
 internal fun explainScoreRules(

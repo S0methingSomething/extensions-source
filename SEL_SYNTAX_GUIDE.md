@@ -29,7 +29,9 @@ candidate: <boolean expr>           ALL candidate lines must pass for an item to
 hide: <boolean expr>                ANY true hide line hides the item (unless a keep line matches)
 keep: <boolean expr>                ANY true keep line overrides every hide line for the item
 dedup: <boolean expr>               enables policy deduplication; items where true participate
-dedupKey: <expr>                    grouping key for deduplication (null/NaN leaves item unmerged)
+dedupKey: <expr>                    grouping/slot key for deduplication (null/NaN leaves item unmerged)
+dedupUnit: <expr>                   atomic cluster unit key within a dedup slot (null = single-item unit)
+dedupSticky: <numeric expr>         sticky-group score margin across ascending slots (null/<=0 disables)
 score: <numeric expr>               contributes to the item's score (multiple score lines add up)
 tier(<points>): <boolean expr>      tier system: if true, item's tier score is <points>
 veto(<points>): <boolean expr>      if true, subtracts <points> from the item's score
@@ -120,19 +122,27 @@ Semantics of the numeric kinds:
   the hidden/scored/labels maps).
 - **keep** lines override `hide:`: when any `keep:` line evaluates to true, the
   item is never hidden (supports `when` gates, rule ids, and `allow`).
-- **dedup** / **dedupKey** lines control policy-driven deduplication:
+- **dedup** / **dedupKey** / **dedupUnit** / **dedupSticky** lines control policy-driven deduplication:
   - Any `dedup:` or `dedupKey:` line turns on policy deduplication.
   - Items where `dedup:` is true (or where `dedupKey:` is non-null when no
-    `dedup:` rule exists) are grouped by `dedupKey:` (falling back to the
-    extension's default chapter key when no `dedupKey:` rule is declared),
-    picking the highest-scoring upload and breaking ties via extension priority.
-  - Multiple `dedupKey:` rules evaluate in declaration order: the **last**
-    active rule (whose `when` gates hold and no `allow` suppresses it) sets the
-    key, so `when` blocks can override a default key or return `null` to keep
-    specific items unmerged.
+    `dedup:` rule exists) are grouped into slots by `dedupKey:` (falling back to
+    the extension's default chapter key when no `dedupKey:` rule is declared).
+  - **`dedupUnit:`** optionally groups items inside the same slot into atomic
+    multi-part units (for example `frac(number) > 0 ? group : null`). When a
+    unit wins its slot (ranked by weakest-link/min item score, then extension
+    tie-breakers), **all** parts in that unit survive and all competing units in
+    the slot are dropped.
+  - **`dedupSticky:`** specifies a non-negative score margin; walking slots in
+    ascending chapter order, if the previous slot's winning group offers an
+    un-hidden unit within `min(topMargin, activeMargin)` points of the slot's
+    highest-scoring unit, it stays active to prevent group ping-ponging.
+  - Multiple `dedupKey:`, `dedupUnit:`, or `dedupSticky:` rules evaluate in
+    declaration order: the **last** active rule (whose `when` gates hold and no
+    `allow` suppresses it) wins, so `when` blocks can override defaults or
+    return `null` to disable merging/clustering/stickiness for specific items.
 - **label** lines: all matching labels are collected **in declaration order**.
 
-A program with no `score`/`hide`/`keep`/`dedup`/`dedupKey`/`candidate`/`let` lines throws
+A program with no `score`/`hide`/`keep`/`dedup`/`dedupKey`/`dedupUnit`/`dedupSticky`/`candidate`/`let` lines throws
 `"No rules found"`. There is no "else"; absence of rules means default behavior.
 
 ### 2. Lexical rules
@@ -289,7 +299,7 @@ declared below — otherwise compile fails with
 | `preferredScanlators` | n/a | *Preferred scanlators* list (defaults to official publishers) |
 | `genres`, `status` | series scoring constants | typed `List<String>` (`genres` + sorted tags) and `"ongoing"`/`"completed"`/`"hiatus"`/`"cancelled"` (or `null`) |
 | `type`, `year`, `originalLanguage`, `seriesSlug` | series scoring constants | from series metadata (`"Manga"`/`"Manhwa"`/`"Manhua"`/`"OEL"`/`"One Shot"`, `year`, `"ja"`/`"ko"`/`"zh"`/`"en"`, slug; `null` when absent) |
-| Bucket facts (`isDecimal`, `parts`, `bucketParts`, `fullExists`, `fullSameGroup`, `fullExistsAnyVolume`, `fullPages`, `fullSameGroupPages`, `decimalPagesSum`, `isCleanBody`, `sameNumberCount`, `sameNumberGroups`, `hasPrevChapter`, `hasNextChapter`) | yes | yes (per-volume and per-group bucketed via `volume` and `group`) |
+| Bucket facts (`isDecimal`, `parts`, `bucketParts`, `fullExists`, `fullSameGroup`, `fullExistsAnyVolume`, `fullPages`, `fullSameGroupPages`, `decimalPagesSum`, `bucketDecimalPagesSum`, `isCleanBody`, `sameNumberCount`, `sameNumberGroups`, `hasPrevChapter`, `hasNextChapter`) | yes | yes (collision-aware volume scoping + per-group bucketing) |
 | Series baselines (`seriesChapterCount`, `seriesMedianPages`, `seriesMedianWidth`, `seriesMedianMbPerPage`, `groupChapters`) | yes (`seriesMedianWidth`/`seriesMedianMbPerPage` populated when `width`/`size` exist) | `seriesChapterCount`, `seriesMedianPages`, `groupChapters` populated (`seriesMedianWidth`, `seriesMedianMbPerPage` `null`) |
 
 **Porting notes:**

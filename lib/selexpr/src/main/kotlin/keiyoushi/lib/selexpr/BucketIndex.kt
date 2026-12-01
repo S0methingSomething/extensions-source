@@ -5,6 +5,7 @@ import java.util.Locale
 
 internal class BucketExtras(
     val bucketParts: Int = 0,
+    val bucketDecimalPagesSum: Int = 0,
     val fullSameGroupPages: Int? = null,
     val sameNumberCount: Int = 0,
     val sameNumberGroups: Int = 0,
@@ -17,9 +18,11 @@ private val EMPTY_BUCKET_EXTRAS = BucketExtras()
 /**
  * Facts about the whole-number chapter bucket that contains an upload.
  *
- * `fullExists` is volume-local. [fullExistsAnyVolume] also reports a matching
- * full chapter from another volume. Page totals are group-local and count each
- * decimal chapter number once.
+ * `fullExists` is volume-local when chapter numbers collide across multiple
+ * non-null volumes, and series-wide when volumes are non-colliding.
+ * [fullExistsAnyVolume] always reports a matching full chapter from any volume.
+ * [decimalPagesSum] and [parts] are group-local, whereas [bucketDecimalPagesSum]
+ * and [bucketParts] span all groups in the bucket (taking max pages per distinct decimal).
  */
 public class BucketFacts internal constructor(
     public val isDecimal: Boolean,
@@ -32,6 +35,7 @@ public class BucketFacts internal constructor(
     private val extras: BucketExtras = EMPTY_BUCKET_EXTRAS,
 ) {
     public val bucketParts: Int get() = extras.bucketParts
+    public val bucketDecimalPagesSum: Int get() = extras.bucketDecimalPagesSum
     public val fullSameGroupPages: Int? get() = extras.fullSameGroupPages
     public val sameNumberCount: Int get() = extras.sameNumberCount
     public val sameNumberGroups: Int get() = extras.sameNumberGroups
@@ -60,11 +64,18 @@ public class BucketIndex<T>(
     private class LocalBucket(val id: Int) {
         var fullExists: Boolean = false
         var fullPages: Int? = null
-        var distinctDecimals: HashSet<Double>? = null
+        var decimalPagesSum: Int = 0
+        private var decimalMaxPages: HashMap<Double, Int>? = null
 
-        fun addDecimal(value: Double) {
-            val decimals = distinctDecimals ?: HashSet<Double>().also { distinctDecimals = it }
-            decimals.add(value)
+        val distinctDecimalCount: Int get() = decimalMaxPages?.size ?: 0
+
+        fun addDecimal(value: Double, pageCount: Int) {
+            val decimals = decimalMaxPages ?: HashMap<Double, Int>().also { decimalMaxPages = it }
+            val previousPages = decimals[value]
+            if (previousPages == null || pageCount > previousPages) {
+                decimals[value] = pageCount
+                decimalPagesSum += pageCount - (previousPages ?: 0)
+            }
         }
     }
 
@@ -155,20 +166,24 @@ public class BucketIndex<T>(
         var nextVolumeId = 1
         var nextGroupId = 1
 
+        fun resolveVolumeId(item: T): Int? = volume(item)?.let { raw ->
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) {
+                null
+            } else {
+                val normalized = normalizedVolumes.getOrPut(trimmed) { trimmed.lowercase(Locale.ROOT) }
+                volumeIds.getOrPut(normalized) { nextVolumeId++ }
+            }
+        }
+
+        val volumeHasCollisions = detectVolumeCollisions(items, ::resolveVolumeId)
+
         fun addUpload(item: T) {
             val chapterNumber = number(item) ?: return
             if (!chapterNumber.isFinite() || chapterNumber < 0.0) return
             val integerPart = chapterNumber.toInt()
 
-            val volumeId = volume(item)?.let { raw ->
-                val trimmed = raw.trim()
-                if (trimmed.isEmpty()) {
-                    null
-                } else {
-                    val normalized = normalizedVolumes.getOrPut(trimmed) { trimmed.lowercase(Locale.ROOT) }
-                    volumeIds.getOrPut(normalized) { nextVolumeId++ }
-                }
-            }
+            val volumeId = if (volumeHasCollisions) resolveVolumeId(item) else null
             val groupId = group(item)?.let { raw ->
                 val trimmed = raw.trim()
                 if (trimmed.isEmpty()) {
@@ -190,11 +205,11 @@ public class BucketIndex<T>(
 
             val isFull = chapterNumber == integerPart.toDouble() && !partial(item)
             val isDecimal = chapterNumber != integerPart.toDouble()
+            val pageCount = pages(item)
 
             if (isFull) {
                 local.fullExists = true
                 groupBucket.fullExists = true
-                val pageCount = pages(item)
                 if (pageCount != null) {
                     val currentFullPages = local.fullPages
                     if (currentFullPages == null || pageCount > currentFullPages) local.fullPages = pageCount
@@ -204,8 +219,9 @@ public class BucketIndex<T>(
                 fullsByChapter.add(integerPart)
             }
             if (isDecimal) {
-                local.addDecimal(chapterNumber)
-                groupBucket.addDecimal(chapterNumber, pages(item) ?: 0)
+                val nonNullPages = pageCount ?: 0
+                local.addDecimal(chapterNumber, nonNullPages)
+                groupBucket.addDecimal(chapterNumber, nonNullPages)
             }
             itemMeta[item] = ItemMeta(
                 local = local,
@@ -227,6 +243,24 @@ public class BucketIndex<T>(
         }
     }
 
+    private fun detectVolumeCollisions(items: List<T>, resolveVolumeId: (T) -> Int?): Boolean {
+        val volumeByChapter = HashMap<Int, Int>(capacity(items.size))
+        for (item in items) {
+            val chapterNumber = number(item)
+            val volumeId = if (chapterNumber != null && chapterNumber.isFinite() && chapterNumber >= 0.0) {
+                resolveVolumeId(item)
+            } else {
+                null
+            }
+            if (chapterNumber != null && volumeId != null) {
+                val integerPart = chapterNumber.toInt()
+                val existing = volumeByChapter.putIfAbsent(integerPart, volumeId)
+                if (existing != null && existing != volumeId) return true
+            }
+        }
+        return false
+    }
+
     public fun facts(item: T): BucketFacts {
         val meta = itemMeta[item] ?: return emptyFacts()
         return BucketFacts(
@@ -238,7 +272,8 @@ public class BucketIndex<T>(
             fullPages = meta.local.fullPages,
             decimalPagesSum = meta.group.decimalPagesSum,
             extras = BucketExtras(
-                bucketParts = meta.local.distinctDecimals?.size ?: 0,
+                bucketParts = meta.local.distinctDecimalCount,
+                bucketDecimalPagesSum = meta.local.decimalPagesSum,
                 fullSameGroupPages = meta.group.fullPages,
                 sameNumberCount = meta.exact.uploadCount,
                 sameNumberGroups = meta.exact.distinctGroups,

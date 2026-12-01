@@ -20,7 +20,8 @@ import keiyoushi.annotation.Source
 import keiyoushi.lib.chapterpolicy.ChapterAdapter
 import keiyoushi.lib.chapterpolicy.ChapterPolicy
 import keiyoushi.lib.chapterpolicy.ChapterSelection
-import keiyoushi.lib.chapterpolicy.deduplicateByKey
+import keiyoushi.lib.chapterpolicy.ClusterStickyConfig
+import keiyoushi.lib.chapterpolicy.deduplicateClusters
 import keiyoushi.lib.chapterpolicy.filterCopies
 import keiyoushi.lib.chapterpolicy.filterOnePerChapter
 import keiyoushi.lib.chapterpolicy.filterOnePerGroup
@@ -270,7 +271,18 @@ abstract class Toonkotsu :
             )
         }
         val chapterList = if (policyDedupKeys != null) {
-            deduplicateByKey(
+            val stickyMargins = report.dedupStickyMargins
+            val stickyConfig = if (stickyMargins != null) {
+                ClusterStickyConfig<ChapterDto>(
+                    scoreOf = { if (rules == null) 0.0 else report.scores.getValue(it) },
+                    groupOf = { it.groupName },
+                    marginOf = { stickyMargins[it] },
+                    orderKeyOf = { it.n },
+                )
+            } else {
+                null
+            }
+            deduplicateClusters(
                 items = visibleUploads,
                 keyOf = { upload ->
                     if (upload in policyDedupKeys) {
@@ -280,6 +292,8 @@ abstract class Toonkotsu :
                     }
                 },
                 winnerComparator = winnerComparator,
+                unitOf = { upload -> report.dedupUnits?.get(upload) },
+                sticky = stickyConfig,
             )
         } else {
             when (mode) {
@@ -470,7 +484,7 @@ abstract class Toonkotsu :
         EditTextPreference(screen.context).apply {
             key = PREF_CHAPTER_RULES
             title = "Chapter scoring rules"
-            summary = "The whole chapter policy, one rule per line: `score:`, `hide:`, `keep:`, `dedup:`, `dedupKey:`, " +
+            summary = "The whole chapter policy, one rule per line: `score:`, `hide:`, `keep:`, `dedup:`, `dedupKey:`, `dedupUnit:`, `dedupSticky:`, " +
                 "`candidate:`, `label '<Text>':`, `tier(<points>):`, `veto(<points>):`, `<points>:` or `let <name> =` followed by an expression. " +
                 "Uploads of a chapter are ranked by the summed scores; `hide:` rules remove uploads in every mode unless overridden by `keep:`"
             dialogTitle = "Chapter scoring rules"
@@ -481,7 +495,7 @@ abstract class Toonkotsu :
                 Series baselines: seriesChapterCount, seriesMedianPages, seriesMedianWidth, seriesMedianMbPerPage, groupChapters
                 Preferences: preferredSources, preferredGroups, preferredScanlators
                 Ranks: sourceRank, groupRank (0-based when matched, null otherwise)
-                Bucket facts: isDecimal, parts, bucketParts, fullExists, fullSameGroup, fullExistsAnyVolume, fullPages, fullSameGroupPages, decimalPagesSum, isCleanBody, sameNumberCount, sameNumberGroups, hasPrevChapter, hasNextChapter
+                Bucket facts: isDecimal, parts, bucketParts, fullExists, fullSameGroup, fullExistsAnyVolume, fullPages, fullSameGroupPages, decimalPagesSum, bucketDecimalPagesSum, isCleanBody, sameNumberCount, sameNumberGroups, hasPrevChapter, hasNextChapter
             """.trimIndent()
             setDefaultValue(DEFAULT_CHAPTER_RULES)
             setOnBindEditTextListener { editText ->

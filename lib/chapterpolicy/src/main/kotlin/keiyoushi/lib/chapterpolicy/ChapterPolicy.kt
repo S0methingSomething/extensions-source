@@ -5,6 +5,8 @@ import keiyoushi.lib.selexpr.BucketIndex
 import keiyoushi.lib.selexpr.EvaluationFrame
 import keiyoushi.lib.selexpr.Rules
 import keiyoushi.lib.selexpr.VariableType
+import keiyoushi.lib.selexpr.dedupSticky
+import keiyoushi.lib.selexpr.dedupUnit
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -30,6 +32,7 @@ public val BUCKET_FACT_VARIABLES: Set<String> = setOf(
     "decimalPagesSum",
     "isCleanBody",
     "bucketParts",
+    "bucketDecimalPagesSum",
     "fullSameGroupPages",
     "sameNumberCount",
     "sameNumberGroups",
@@ -84,6 +87,7 @@ public val STANDARD_CHAPTER_RULE_VARIABLES: Map<String, VariableType> = mapOf(
     "decimalPagesSum" to VariableType.NUMBER,
     "isCleanBody" to VariableType.BOOLEAN,
     "bucketParts" to VariableType.NUMBER,
+    "bucketDecimalPagesSum" to VariableType.NUMBER,
     "fullSameGroupPages" to VariableType.NUMBER,
     "sameNumberCount" to VariableType.NUMBER,
     "sameNumberGroups" to VariableType.NUMBER,
@@ -118,6 +122,8 @@ public class PolicyResult<T>(
     public val labels: Map<T, List<String>>,
     public val likes: Map<String, Int>?,
     public val dedupKeys: Map<T, Any?>? = null,
+    public val dedupUnits: Map<T, Any?>? = null,
+    public val dedupStickyMargins: Map<T, Double>? = null,
 ) {
     public val visible: List<T> get() = items.filterNot { it in hidden }
 }
@@ -190,7 +196,7 @@ public class ChapterPolicy<T>(
                         async { evaluateSlice(context, chunk) }
                     }.awaitAll()
                 }
-                mergeSlices(eligible, slices, likes, rules.hasDedupPolicy)
+                mergeSlices(eligible, slices, likes, rules.hasDedupPolicy, rules.hasDedupUnitRules, rules.hasDedupStickyRules)
             }
         }
     }
@@ -212,8 +218,10 @@ public class ChapterPolicy<T>(
         val scores: HashMap<T, Double> = HashMap(),
         val labels: HashMap<T, List<String>> = HashMap(),
         val dedupKeys: HashMap<T, Any?>? = null,
+        val dedupUnits: HashMap<T, Any?>? = null,
+        val dedupStickyMargins: HashMap<T, Double>? = null,
     ) {
-        fun toPolicyResult(eligible: List<T>, likes: Map<String, Int>?): PolicyResult<T> = PolicyResult(eligible, hidden, scores, labels, likes, dedupKeys)
+        fun toPolicyResult(eligible: List<T>, likes: Map<String, Int>?): PolicyResult<T> = PolicyResult(eligible, hidden, scores, labels, likes, dedupKeys, dedupUnits, dedupStickyMargins)
     }
 
     private fun prepareEvaluation(
@@ -259,6 +267,8 @@ public class ChapterPolicy<T>(
         val scores = HashMap<T, Double>(slice.size)
         val labels = HashMap<T, List<String>>()
         val dedupKeys = if (rules.hasDedupPolicy) HashMap<T, Any?>() else null
+        val dedupUnits = if (rules.hasDedupUnitRules) HashMap<T, Any?>() else null
+        val dedupStickyMargins = if (rules.hasDedupStickyRules) HashMap<T, Double>() else null
 
         for (item in slice) {
             frame.clear()
@@ -284,9 +294,15 @@ public class ChapterPolicy<T>(
                         dedupKeys[item] = null
                     }
                 }
+                if (dedupUnits != null) {
+                    rules.dedupUnit(frame)?.let { unit -> dedupUnits[item] = unit }
+                }
+                if (dedupStickyMargins != null) {
+                    rules.dedupSticky(frame)?.let { margin -> dedupStickyMargins[item] = margin }
+                }
             }
         }
-        return SliceResult(hidden, scores, labels, dedupKeys)
+        return SliceResult(hidden, scores, labels, dedupKeys, dedupUnits, dedupStickyMargins)
     }
 
     private fun mergeSlices(
@@ -294,11 +310,15 @@ public class ChapterPolicy<T>(
         slices: List<SliceResult<T>>,
         likes: Map<String, Int>?,
         hasDedupPolicy: Boolean,
+        hasDedupUnits: Boolean,
+        hasDedupSticky: Boolean,
     ): PolicyResult<T> {
         val hidden = HashSet<T>()
         val scores = HashMap<T, Double>(eligible.size)
         val labels = HashMap<T, List<String>>()
         val dedupKeys = if (hasDedupPolicy) HashMap<T, Any?>() else null
+        val dedupUnits = if (hasDedupUnits) HashMap<T, Any?>() else null
+        val dedupStickyMargins = if (hasDedupSticky) HashMap<T, Double>() else null
         for (slice in slices) {
             hidden.addAll(slice.hidden)
             scores.putAll(slice.scores)
@@ -306,8 +326,14 @@ public class ChapterPolicy<T>(
             if (dedupKeys != null && slice.dedupKeys != null) {
                 dedupKeys.putAll(slice.dedupKeys)
             }
+            if (dedupUnits != null && slice.dedupUnits != null) {
+                dedupUnits.putAll(slice.dedupUnits)
+            }
+            if (dedupStickyMargins != null && slice.dedupStickyMargins != null) {
+                dedupStickyMargins.putAll(slice.dedupStickyMargins)
+            }
         }
-        return PolicyResult(eligible, hidden, scores, labels, likes, dedupKeys)
+        return PolicyResult(eligible, hidden, scores, labels, likes, dedupKeys, dedupUnits, dedupStickyMargins)
     }
 
     private fun normalizedGroupKey(item: T): String? = adapter.group(item)
@@ -350,6 +376,7 @@ public class ChapterPolicy<T>(
         bind("decimalPagesSum", facts.decimalPagesSum)
         bind("isCleanBody", facts.isCleanBody)
         bind("bucketParts", facts.bucketParts)
+        bind("bucketDecimalPagesSum", facts.bucketDecimalPagesSum)
         bind("fullSameGroupPages", facts.fullSameGroupPages)
         bind("sameNumberCount", facts.sameNumberCount)
         bind("sameNumberGroups", facts.sameNumberGroups)

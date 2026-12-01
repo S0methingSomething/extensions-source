@@ -268,4 +268,52 @@ class BucketIndexTest {
         // Negative chapters remain excluded.
         assertFalse(index.facts(neg).fullExists)
     }
+
+    @Test
+    fun `collision-based volume scoping merges uncollided volumes and isolates colliding ones`() {
+        // Continuous series: Vol 3 Ch 20 + Vol null Ch 20 + Vol null decimals -> no multi-volume collision!
+        val v3Ch20 = Chapter(20.0, "3", "Official", 20)
+        val nullCh20 = Chapter(20.0, null, "ScanA", 18)
+        val nullCh20p1 = Chapter(20.1, null, "ScanB", 9)
+        val nullCh20p2 = Chapter(20.2, null, "ScanC", 10)
+
+        val continuous = index(listOf(v3Ch20, nullCh20, nullCh20p1, nullCh20p2))
+        val f20p1 = continuous.facts(nullCh20p1)
+        assertTrue(f20p1.fullExists)
+        assertEquals(20, f20p1.fullPages)
+        assertEquals(2, f20p1.bucketParts)
+        assertEquals(19, f20p1.bucketDecimalPagesSum)
+
+        // Add colliding Ch 1 in Vol 1 and Vol 2 -> volume scoping activates.
+        val v1Ch1 = Chapter(1.0, "1", "Official", 20)
+        val v2Ch1 = Chapter(1.0, "2", "Official", 20)
+        val colliding = index(listOf(v1Ch1, v2Ch1, v3Ch20, nullCh20, nullCh20p1, nullCh20p2))
+        val colliding20p1 = colliding.facts(nullCh20p1)
+        assertTrue(colliding20p1.fullExists) // nullCh20 is in the same null volume
+        assertEquals(18, colliding20p1.fullPages) // v3Ch20 (20p) is isolated to Vol 3
+        assertTrue(colliding20p1.fullExistsAnyVolume)
+    }
+
+    @Test
+    fun `bucketDecimalPagesSum takes max pages per distinct decimal across all groups`() {
+        val a1Low = Chapter(10.1, null, "Group A", 8)
+        val a1High = Chapter(10.1, null, "Group A", 12)
+        val a2 = Chapter(10.2, null, "Group A", 7)
+        val b1 = Chapter(10.1, null, "Group B", 10)
+        val b3 = Chapter(10.3, null, "Group B", 9)
+
+        val idx = index(listOf(a1Low, a1High, a2, b1, b3))
+
+        val fa = idx.facts(a1High)
+        assertEquals(2, fa.parts)
+        assertEquals(19, fa.decimalPagesSum)
+        assertEquals(3, fa.bucketParts)
+        assertEquals(28, fa.bucketDecimalPagesSum) // max(12,10)=12 + 7 + 9 = 28
+
+        val fb = idx.facts(b3)
+        assertEquals(2, fb.parts)
+        assertEquals(19, fb.decimalPagesSum)
+        assertEquals(3, fb.bucketParts)
+        assertEquals(28, fb.bucketDecimalPagesSum)
+    }
 }

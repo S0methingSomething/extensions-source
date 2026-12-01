@@ -1,6 +1,8 @@
 package eu.kanade.tachiyomi.extension.en.toonkotsu
 
 import keiyoushi.lib.selexpr.SelExpr
+import keiyoushi.lib.selexpr.dedupSticky
+import keiyoushi.lib.selexpr.dedupUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -528,5 +530,32 @@ class DefaultChapterRulesTest {
         assertFalse(rules.hides(frame))
         assertTrue(rules.dedups(frame))
         assertEquals("2.0:0.0", rules.dedupKey(frame))
+    }
+
+    @Test
+    fun `toonkotsu schema supports dedupUnit dedupSticky and bucketDecimalPagesSum`() {
+        val rules = SelExpr.compile(
+            """
+            dedup: not isVolume
+            dedupKey: floor(number)
+            dedupUnit: isDecimal ? group : null
+            dedupSticky: 100
+            score: bucketDecimalPagesSum
+            """.trimIndent(),
+            CHAPTER_RULE_VARIABLES,
+        )
+
+        val frame = rules.newFrame()
+        frame.set("group", "Group A")
+        frame.set("isVolume", false)
+        frame.set("isDecimal", true)
+        frame.set("number", 10.1)
+        frame.set("bucketDecimalPagesSum", 24)
+
+        assertEquals("Group A", rules.dedupUnit(frame))
+        assertEquals(100.0, rules.dedupSticky(frame))
+        assertEquals(24.0, rules.score(frame), 1e-6)
+        assertEquals("Group A", rules.explain(frame).dedupUnit)
+        assertEquals(100.0, rules.explain(frame).dedupSticky)
     }
 }

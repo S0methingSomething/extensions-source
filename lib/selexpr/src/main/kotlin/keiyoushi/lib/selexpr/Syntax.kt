@@ -29,6 +29,8 @@ internal object Syntax {
         private val pendingKeeps = mutableListOf<PendingHide>()
         private val pendingDedups = mutableListOf<PendingHide>()
         private val pendingDedupKeys = mutableListOf<PendingHide>()
+        private val pendingDedupUnits = mutableListOf<PendingHide>()
+        private val pendingDedupStickies = mutableListOf<PendingHide>()
         private val pendingCandidates = mutableListOf<PendingCandidate>()
         private val pendingLabels = mutableListOf<PendingLabel>()
         private val allowEntries = mutableListOf<PendingAllow>()
@@ -44,6 +46,8 @@ internal object Syntax {
                     pendingKeeps.forEach { it.name?.let(::add) }
                     pendingDedups.forEach { it.name?.let(::add) }
                     pendingDedupKeys.forEach { it.name?.let(::add) }
+                    pendingDedupUnits.forEach { it.name?.let(::add) }
+                    pendingDedupStickies.forEach { it.name?.let(::add) }
                     pendingCandidates.forEach { it.name?.let(::add) }
                     pendingLabels.forEach { add(it.label) }
                 }
@@ -68,12 +72,9 @@ internal object Syntax {
             val dedupRules = pendingDedups.map {
                 DedupRule(gatedBoolean(it.name, it.gates, it.expression), it.name, it.description, it.expression)
             }
-            val dedupKeyRules = pendingDedupKeys.map {
-                val allow = anyAllow(it.name)
-                val gateParts = if (allow == null) it.gates else it.gates + factory.unary("!", allow)
-                val gate = if (gateParts.isEmpty()) null else gateParts.reduce { l, r -> factory.binary("and", l, r) }
-                DedupKeyRule(gate, it.expression, it.name, it.description, it.expression)
-            }
+            val dedupKeyRules = pendingDedupKeys.map(::toGatedRule)
+            val dedupUnitRules = pendingDedupUnits.map(::toGatedRule)
+            val dedupStickyRules = pendingDedupStickies.map(::toGatedRule)
             val candidateRules = pendingCandidates.map {
                 CandidateRule(gatedBoolean(it.name, it.gates, it.expression), it.name, it.description, it.expression)
             }
@@ -86,6 +87,8 @@ internal object Syntax {
                 keepRules,
                 dedupRules,
                 dedupKeyRules,
+                dedupUnitRules,
+                dedupStickyRules,
                 candidateRules,
                 bindings,
             ).any { it.isNotEmpty() }
@@ -97,7 +100,7 @@ internal object Syntax {
                 hideRules.forEach { addAll(it.expression.hostVariables) }
                 keepRules.forEach { addAll(it.expression.hostVariables) }
                 dedupRules.forEach { addAll(it.expression.hostVariables) }
-                dedupKeyRules.forEach {
+                (dedupKeyRules + dedupUnitRules + dedupStickyRules).forEach {
                     it.gate?.let { gate -> addAll(gate.hostVariables) }
                     addAll(it.expression.hostVariables)
                 }
@@ -113,8 +116,15 @@ internal object Syntax {
                 candidateRules = candidateRules,
                 labelRules = labelRules,
                 variables = variables,
-                directives = PolicyDirectives(keepRules, dedupRules, dedupKeyRules),
+                directives = PolicyDirectives(keepRules, dedupRules, dedupKeyRules, dedupUnitRules, dedupStickyRules),
             )
+        }
+
+        private fun toGatedRule(pending: PendingHide): DedupKeyRule {
+            val allow = anyAllow(pending.name)
+            val gateParts = if (allow == null) pending.gates else pending.gates + factory.unary("!", allow)
+            val gate = if (gateParts.isEmpty()) null else gateParts.reduce { l, r -> factory.binary("and", l, r) }
+            return DedupKeyRule(gate, pending.expression, pending.name, pending.description, pending.expression)
         }
 
         /** allow '<id>' conditions that suppress a named rule, when-gated at registration. */
@@ -212,7 +222,7 @@ internal object Syntax {
                     }
                     target += PendingHide(rule.expression, rule.id, rule.description, whenGates)
                 }
-                "dedupKey" -> {
+                KW_DEDUP_KEY, "dedupUnit" -> {
                     val rule = parseColonRule(tokens, lineNumber)
                     if (rule.expression.type == ValueType.BOOLEAN) {
                         throw SelExprException(
@@ -220,7 +230,14 @@ internal object Syntax {
                         )
                     }
                     rejectUnavailableBucketVariables(rule.expression, lineNumber)
-                    pendingDedupKeys += PendingHide(rule.expression, rule.id, rule.description, whenGates)
+                    val target = if (keyword == KW_DEDUP_KEY) pendingDedupKeys else pendingDedupUnits
+                    target += PendingHide(rule.expression, rule.id, rule.description, whenGates)
+                }
+                "dedupSticky" -> {
+                    val rule = parseColonRule(tokens, lineNumber)
+                    requireNumeric(rule.expression, lineNumber)
+                    rejectUnavailableBucketVariables(rule.expression, lineNumber)
+                    pendingDedupStickies += PendingHide(rule.expression, rule.id, rule.description, whenGates)
                 }
                 "candidate" -> {
                     val rule = parseColonRule(tokens, lineNumber)
@@ -1110,6 +1127,7 @@ internal object Syntax {
         "decimalPagesSum",
         "isCleanBody",
         "bucketParts",
+        "bucketDecimalPagesSum",
         "fullSameGroupPages",
         "sameNumberCount",
         "sameNumberGroups",
@@ -1147,8 +1165,23 @@ internal object Syntax {
     )
 
     private const val BLANK_NAME_MESSAGE = "Rule name must not be blank"
+    private const val KW_DEDUP_KEY = "dedupKey"
 
-    private val KEYWORD_RULES = setOf("let", "allow", "hide", "keep", "dedup", "dedupKey", "candidate", "score", "tier", "veto", "label")
+    private val KEYWORD_RULES = setOf(
+        "let",
+        "allow",
+        "hide",
+        "keep",
+        "dedup",
+        KW_DEDUP_KEY,
+        "dedupUnit",
+        "dedupSticky",
+        "candidate",
+        "score",
+        "tier",
+        "veto",
+        "label",
+    )
 
     private val BUILT_INS = setOf(
         "includes",
