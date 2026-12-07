@@ -3,10 +3,10 @@ package eu.kanade.tachiyomi.extension.en.toonkotsu
 import keiyoushi.lib.chapterpolicy.ChapterSelection
 
 internal fun chapterRuleWinnerComparator(
-    score: (ChapterDto) -> Double,
+    score: (ChapterUpload) -> Double,
     preferredGroups: List<String>,
     likes: Map<String, Int>,
-): Comparator<ChapterDto> = Comparator { left, right ->
+): Comparator<ChapterUpload> = Comparator { left, right ->
     ChapterSelection.compareScoresDescending(score(left), score(right)).takeIf { it != 0 }
         ?: left.partial.compareTo(right.partial).takeIf { it != 0 }
         ?: ChapterSelection.compareNullableRanks(
@@ -16,4 +16,4 @@ internal fun chapterRuleWinnerComparator(
         ?: right.likeCount(likes).compareTo(left.likeCount(likes))
 }
 
-private fun ChapterDto.likeCount(likes: Map<String, Int>): Int = likes[id.toString()] ?: 0
+private fun ChapterUpload.likeCount(likes: Map<String, Int>): Int = likes[id] ?: 0

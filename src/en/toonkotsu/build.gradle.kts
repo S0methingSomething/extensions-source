@@ -27,6 +27,8 @@ android {
         warningsAsErrors = true
         checkAllWarnings = true
         checkTestSources = true
+        // ImageDecoder's native libraries are compile-only; the reader app supplies them, not this APK.
+        disable += "Aligned16KB"
     }
 }
 
@@ -105,7 +107,7 @@ tasks.matching { it.name.startsWith("ksp") && it.name.contains("UnitTest") }.con
 
 keiyoushi {
     name = "Toonkotsu"
-    versionCode = 24
+    versionCode = 25
     contentWarning = ContentWarning.MIXED
     pkgName = "s0mething.toonkotsu"
 
@@ -115,10 +117,16 @@ keiyoushi {
     }
 
     deeplink {
+        path("/manga/..*")
+        path("/read/..*")
         path("/title/..*")
-        path("/author/..*")
         path("/tag/..*")
-        path("/year/..*")
+        path("/tags/..*")
+        path("/author/..*")
         path("/group/..*")
     }
+}
+
+dependencies {
+    implementation(project(":lib:imagedecoder"))
 }

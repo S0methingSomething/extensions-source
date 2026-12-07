@@ -20,8 +20,8 @@ class ChapterRankingTest {
         partial: Boolean = false,
         source: String? = null,
         number: Double? = 1.0,
-    ) = ChapterDto(
-        id = id,
+    ) = ChapterUpload(
+        id = id.toString(),
         number = number,
         label = "Chapter 1",
         group = group?.let(::GroupDto),
@@ -111,7 +111,7 @@ class ChapterRankingTest {
     fun `scored upload ordering puts score before partial status`() {
         val complete = chapter(1)
         val partial = chapter(2, partial = true)
-        val comparator = scoredUploadComparator<ChapterDto>(
+        val comparator = scoredUploadComparator<ChapterUpload>(
             score = { if (it.partial) 20.0 else 10.0 },
             sourceRank = { null },
             partial = { it.partial },
@@ -126,7 +126,7 @@ class ChapterRankingTest {
         val unmatched = chapter(1)
         val matched = chapter(2)
         val nan = chapter(3)
-        val comparator = scoredUploadComparator<ChapterDto>(
+        val comparator = scoredUploadComparator<ChapterUpload>(
             score = { if (it.id == nan.id) Double.NaN else 10.0 },
             sourceRank = { if (it.id == matched.id) 0 else null },
             partial = { it.partial },

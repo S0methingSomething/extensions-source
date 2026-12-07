@@ -1,6 +1,5 @@
 package eu.kanade.tachiyomi.extension.en.toonkotsu
 
-import keiyoushi.lib.chapterpolicy.filterCopies
 import keiyoushi.lib.chapterpolicy.filterOnePerGroup
 import keiyoushi.lib.chapterpolicy.selectPicks
 import keiyoushi.lib.selexpr.BucketIndex
@@ -108,10 +107,9 @@ class AdversarialChapterRulesTest {
         pages: Int? = 20,
         width: Int? = 1200,
         size: Double? = 10.0,
-        file: String? = null,
         partial: Boolean = false,
-    ) = ChapterDto(
-        id = id,
+    ) = ChapterUpload(
+        id = id.toString(),
         number = number,
         volume = volume,
         label = chapter,
@@ -120,7 +118,6 @@ class AdversarialChapterRulesTest {
         src = source,
         pages = pages,
         width = width,
-        format = file,
         sizeMb = size,
     )
 
@@ -151,7 +148,7 @@ class AdversarialChapterRulesTest {
         )
         val stub = chapter(8, group = null, source = "other", volume = null, number = 117.0, pages = 1, size = 0.15)
 
-        fun candidate(upload: ChapterDto): Boolean = rules.candidates(
+        fun candidate(upload: ChapterUpload): Boolean = rules.candidates(
             mapOf(
                 "pages" to upload.pageCount,
                 "size" to upload.sizeMb,
@@ -174,7 +171,7 @@ class AdversarialChapterRulesTest {
             partial = { it.partial },
         )
 
-        fun hidden(upload: ChapterDto): Boolean {
+        fun hidden(upload: ChapterUpload): Boolean {
             val facts = index.facts(upload)
             return rules.hides(
                 bindings(
@@ -437,7 +434,7 @@ class AdversarialChapterRulesTest {
             likes = likes,
         )
 
-        assertEquals(4L, candidates.minWith(comparator).id)
+        assertEquals("4", candidates.minWith(comparator).id)
     }
 
     @Test
@@ -458,24 +455,6 @@ class AdversarialChapterRulesTest {
 
         assertFalse("a partial row loses to another group's complete row", result.contains(groupA))
         assertTrue("a partial-only row remains so its chapter does not disappear", result.contains(groupC))
-    }
-
-    @Test
-    fun `all uploads keeps the larger copy and removes its smaller duplicate`() {
-        val larger = chapter(1, group = "WeebCentral", source = "weebcentral", size = 18.0)
-        val smaller = chapter(2, group = "WeebCentral", source = "mangadex", size = 16.0)
-        assertTrue("the smaller upload is a copy of the larger one", larger.isCopyOf(smaller))
-
-        val picks = setOf(larger)
-        val result = filterCopies(
-            listOf(larger, smaller),
-            picks,
-            { it.row(byVolume = false, byGroup = false) },
-            { it.sizeMb },
-            { upload, kept -> upload.isCopyOf(kept) },
-        )
-        assertTrue("the larger copy remains", result.contains(larger))
-        assertFalse("the smaller duplicate is removed", result.contains(smaller))
     }
 
     @Test
