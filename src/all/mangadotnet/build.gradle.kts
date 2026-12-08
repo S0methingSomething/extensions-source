@@ -109,7 +109,7 @@ keiyoushi {
     name = "MangaDot"
     versionCode = 46
     contentWarning = ContentWarning.MIXED
-    pkgName = "en.mangadotnet"
+    pkgName = "s0mething.mangadotnet"
 
     val oldIds = listOf(
         "ar" to 5133570518916566066L,

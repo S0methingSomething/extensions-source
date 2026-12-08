@@ -3,6 +3,7 @@ import hashlib
 import html
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -13,12 +14,11 @@ from google.protobuf import json_format
 
 # Artifacts downloaded from the build jobs: one APK per extension plus the source metadata JSON
 # emitted by each assembleRelease.
-ARTIFACTS_DIR = Path.home() / "apk-artifacts"
+ARTIFACTS_DIR = Path(os.environ.get("ARTIFACTS_DIR", Path.home() / "apk-artifacts"))
 
 # The checked-out `repo` branch we publish into (the working directory).
 REPO_DIR = Path.cwd()
 
-ICON_BASE_URL = "https://cdn.jsdelivr.net/gh/keiyoushi/extensions-source@main"
 RELEASE_BASE_URL = f"https://github.com/{REPO_NAME}/releases/download"
 ASSET_LIMIT = 495  # Actual limit is 1000 but we upload 2 items per extension.
 UPLOAD_CHUNK_SIZE = 80
@@ -27,13 +27,28 @@ UPLOAD_CHUNK_INTERVAL = 30
 to_delete: list[str] = json.loads(sys.argv[1])
 current_sha = sys.argv[2]
 current_sha_short = current_sha[:7]
+ICON_BASE_URL = f"https://raw.githubusercontent.com/{REPO_NAME}/{current_sha}"
+owner = REPO_NAME.split("/")[0]
+repository_url = f"https://github.com/{REPO_NAME}"
+repository_name = f"{owner} Extensions"
+signing_key = Path(os.environ["REPOSITORY_SIGNING_KEY_FILE"]).read_text().strip()
+if len(signing_key) != 64 or any(c not in "0123456789abcdef" for c in signing_key):
+    raise ValueError(
+        "Expected the SHA-256 fingerprint of the release signing certificate"
+    )
 # Every extension was rebuilt from scratch: the build output is the source of truth, so
 # nothing is carried over from the published index. This is what drops extensions deleted
 # from the source tree, which a diff against the empty tree can't see.
 full_rebuild = sys.argv[3] == "true"
 
-with REPO_DIR.joinpath("index.json").open() as f:
-    remote_proto = json_format.Parse(f.read(), index_pb2.Index())
+remote_proto = index_pb2.Index()
+index_path = REPO_DIR / "index.json"
+if index_path.exists():
+    remote_proto = json_format.Parse(index_path.read_text(), remote_proto)
+    if remote_proto.signingKey and remote_proto.signingKey != signing_key:
+        raise ValueError(
+            "The release signing certificate differs from the published repository"
+        )
 
 remote_extensions = {
     ext.packageName: ext for ext in remote_proto.extensionList.extensions
@@ -75,7 +90,12 @@ def get_icon_url(module: str, theme: str | None) -> str:
     return f"{ICON_BASE_URL}/core/src/main/{ICON_FILE}"
 
 
-for info_file in ARTIFACTS_DIR.glob("**/keiyoushi-source-info.json"):
+info_files = list(ARTIFACTS_DIR.glob("**/keiyoushi-source-info.json"))
+modules = [json.loads(info_file.read_text())["module"] for info_file in info_files]
+if sorted(modules) != ["all.mangadotnet", "en.toonkotsu"]:
+    raise ValueError(f"Expected exactly the two maintained extensions, got {modules}")
+
+for info_file in info_files:
     with info_file.open(encoding="utf-8") as f:
         info = json.load(f)
     package_name = info["packageName"]
@@ -131,9 +151,7 @@ new_extensions.sort(key=lambda item: item[0].packageName)
 changed_extensions = [item for item in new_extensions if item[3]]
 total_changed_extensions = len(changed_extensions)
 release_count = (
-    math.ceil(total_changed_extensions / ASSET_LIMIT)
-    if total_changed_extensions
-    else 0
+    math.ceil(total_changed_extensions / ASSET_LIMIT) if total_changed_extensions else 0
 )
 ext_per_release = (
     math.ceil(total_changed_extensions / release_count) if release_count else 0
@@ -170,15 +188,14 @@ final_extensions.extend(ext for ext, _, _, _ in new_extensions)
 final_extensions.sort(key=lambda ext: ext.packageName)
 
 index = index_pb2.Index(
-    name="Keiyoushi",
-    badgeLabel="KEI",
-    signingKey="9add655a78e96c4ec7a53ef89dccb557cb5d767489fac5e785d671a5a75d4da2",
+    name=repository_name,
+    badgeLabel="S0M",
+    signingKey=signing_key,
     contact=index_pb2.Contact(
-        website="https://keiyoushi.github.io",
-        discord="https://discord.gg/3FbCpdKbdY",
+        website=repository_url,
     ),
     extensionList=index_pb2.ExtensionList(extensions=final_extensions),
-    iconUrl="https://keiyoushi.github.io/android-chrome-192x192.png",
+    iconUrl=f"{ICON_BASE_URL}/core/src/main/{ICON_FILE}",
 )
 
 with REPO_DIR.joinpath("index.json").open("w", encoding="utf-8") as f:
@@ -199,13 +216,30 @@ with release_assets_path.open("w", encoding="utf-8") as f:
 
 with REPO_DIR.joinpath("index.html").open("w", encoding="utf-8") as f:
     f.write(
-        '<!DOCTYPE html>\n<html>\n<head>\n<meta charset="UTF-8">\n<title>apks</title>\n</head>\n<body>\n<pre>\n'
+        '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="UTF-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        f"<title>{html.escape(repository_name)}</title>\n</head>\n<body>\n"
+        f"<h1>{html.escape(repository_name)}</h1>\n"
+        "<p>Custom Toonkotsu and MangaDot extensions with chapter policies.</p>\n"
+        '<p>Repository index: <a href="index.pb">index.pb</a> | '
+        '<a href="index.json">index.json</a></p>\n'
+        "<p>Add this repository URL to your reader:</p>\n"
+        f"<pre>https://raw.githubusercontent.com/{html.escape(REPO_NAME)}/repo/index.pb</pre>\n"
+        f'<p><a href="{html.escape(repository_url)}">Source code</a> | '
+        f'<a href="{html.escape(repository_url)}/releases">Releases</a></p>\n<ul>\n'
     )
     for ext in final_extensions:
         apk_escaped = html.escape(ext.resources.apkUrl)
-        name_escaped = html.escape(f"Tachiyomi: {ext.name}")
-        f.write(f'<a href="{apk_escaped}">{name_escaped}</a>\n')
-    f.write("</pre>\n</body>\n</html>\n")
+        jar_escaped = html.escape(ext.resources.jarUrl)
+        name_escaped = html.escape(f"{ext.name} {ext.versionName}")
+        package_escaped = html.escape(ext.packageName)
+        f.write(
+            f'<li>{name_escaped} — <a href="{apk_escaped}">APK</a> | '
+            f'<a href="{jar_escaped}">JAR</a> <code>{package_escaped}</code></li>\n'
+        )
+    f.write("</ul>\n</body>\n</html>\n")
+
+REPO_DIR.joinpath(".nojekyll").touch()
 
 # --- Upload assets as release ---
 if not changed_extensions:
@@ -233,11 +267,13 @@ def create_release(tag: str):
         tag,
         "--repo",
         REPO_NAME,
+        "--target",
+        current_sha,
         "--draft",
         "--title",
         f"Repository Update {tag}",
         "--notes",
-        f"Automated update from keiyoushi/extensions-source@{current_sha}",
+        f"Automated update from {REPO_NAME}@{current_sha}",
     )
 
 

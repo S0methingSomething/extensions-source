@@ -1,16 +1,21 @@
-# Keiyoushi Extensions
+# S0methingSomething Extensions
+
+This fork maintains custom **Toonkotsu** and **MangaDot** extensions with chapter
+policies. Builds, releases, generated indexes, and the extension-list website all
+live in this repository. See [Publishing](PUBLISHING.md) for workflow setup.
 
 ### Please give the repo a :star:
 
 | Build                                                                                                                                                                               | Need Help?                                                                                                                                              |
 |-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| [![CI](https://github.com/keiyoushi/extensions-source/actions/workflows/build_push.yml/badge.svg)](https://github.com/keiyoushi/extensions-source/actions/workflows/build_push.yml) | [![Discord](https://img.shields.io/discord/1193460528052453448.svg?label=discord&labelColor=7289da&color=2c2f33&style=flat)](https://discord.gg/3FbCpdKbdY) |
+| [![CI](https://github.com/S0methingSomething/extensions-source/actions/workflows/build_push.yml/badge.svg)](https://github.com/S0methingSomething/extensions-source/actions/workflows/build_push.yml) | [Upstream documentation](https://keiyoushi.github.io/docs/) |
 
 ## Usage
 **If you are new to repository/extensions, please read the [Keiyoushi Getting Started guide](https://keiyoushi.github.io/docs/guides/getting-started#adding-the-extension-repo) first.**
 
-* You can add our repo by visiting the [Keiyoushi Website](https://keiyoushi.github.io/add-repo)
-* Otherwise, copy & paste the following URL: https://github.com/keiyoushi/extensions/raw/repo/index.pb
+* Browse the [extension list](https://s0methingsomething.github.io/extensions-source/).
+* Add this repository URL: https://raw.githubusercontent.com/S0methingSomething/extensions-source/repo/index.pb
+* Fork packages are separate installs from upstream; source IDs are preserved.
 
 ## Requests
 

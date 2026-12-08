@@ -107,6 +107,7 @@ keiyoushi {
     name = "Toonkotsu"
     versionCode = 24
     contentWarning = ContentWarning.MIXED
+    pkgName = "s0mething.toonkotsu"
 
     source {
         lang = "en"
