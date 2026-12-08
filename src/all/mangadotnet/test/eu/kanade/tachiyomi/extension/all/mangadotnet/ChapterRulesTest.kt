@@ -1,6 +1,8 @@
 package eu.kanade.tachiyomi.extension.all.mangadotnet
 
 import keiyoushi.lib.chapterpolicy.formatChapterLabels
+import keiyoushi.lib.chapterpolicy.PolicyLinks
+import keiyoushi.lib.selexpr.CompiledRulesCache
 import keiyoushi.lib.selexpr.Rules
 import keiyoushi.lib.selexpr.SelExpr
 import keiyoushi.lib.selexpr.SelExprException
@@ -90,6 +92,53 @@ class ChapterRulesTest {
         uploadedAtMillis = dateUpload,
         pageCount = pageCount,
     )
+
+    @Test
+    fun `linked fragments use MangaDot source fields without merging volumes`() = runTest {
+        val cache = CompiledRulesCache(CHAPTER_RULE_VARIABLES)
+        val linked = PolicyLinks(cache).refresh(
+            "https://example.com/constants.sel\nhttps://example.com/selection.sel",
+            { url ->
+                if (url.endsWith("constants.sel")) {
+                    "let chosenSource = 'user'"
+                } else {
+                    """
+                        dedup: !isVolume
+                        score: source == chosenSource ? 10 : 0
+                        label 'Chosen': source == chosenSource
+                    """.trimIndent()
+                }
+            },
+            {},
+        )
+        val result = selectChapters(
+            uploads = listOf(
+                upload(1f, "Official", "mirror", source = "mirror"),
+                upload(1f, "Other", "user", source = "user"),
+                upload(null, "Official", "volume", volume = 1f, isVolume = true),
+            ),
+            rules = cache.getOrCompile(linked.source),
+            title = "Series",
+            preferredScanlators = listOf("Official"),
+            labelTemplate = "[{labels}]",
+        )
+        assertEquals(2, result.size)
+        assertEquals("Other", result.first().scanlator)
+        assertTrue(result.first().name.contains("[Chosen]"))
+        assertTrue(result.last().url.parseAs<ChapterUrl>().isVolume)
+    }
+
+    @Test
+    fun `blank default does not deduplicate chapters or volumes`() {
+        val uploads = listOf(
+            upload(1f, "Official", "official"),
+            upload(1f, "Other", "other"),
+            upload(null, "Official", "volume", volume = 1f, isVolume = true),
+        )
+        val result = selectChapters(uploads, null, "Series", listOf("Official"))
+        assertEquals(3, result.size)
+        assertEquals(listOf("Official", "Other", "Official"), result.map { it.scanlator })
+    }
 
     @Test
     fun `deduplicated chapters are returned when dedup rule is present`() {

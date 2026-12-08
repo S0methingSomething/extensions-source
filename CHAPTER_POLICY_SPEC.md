@@ -447,6 +447,9 @@ so those branches use their fallback behavior rather than measured facts.
 |---|---|
 | `pref_chapter_list` | mode: `group` / `chapter` / `all` (default `group`) |
 | `pref_chapter_rules` | rule source (validated on change; Toast on compile error) |
+| `pref_chapter_policy_mode` | `local` (default, existing pasted rules) or `linked`; only the selected source is evaluated |
+| `pref_chapter_policy_urls` | linked-mode draft URLs, one HTTPS file URL per line |
+| `pref_chapter_policy_cache` | last validated combined linked program, resolved URLs, and validation timestamp |
 | `pref_chapter_title_labels` | label template, default `[{labels}]` |
 | `pref_preferred_groups` | comma list feeding `groupRank`, `preferredGroups`, and `preferredScanlators` (default `"Official"`) |
 | `pref_hidden_groups` | blocked group-name substrings; removes primary rows and associated alternates |
@@ -455,6 +458,36 @@ so those branches use their fallback behavior rather than measured facts.
 Settings screen order: **Chapter policy** first, then **Browsing**.
 Preferred sources, chapter-name formats, and original-language preferences
 were removed by the rewrite; English covers default to enabled.
+
+#### Linked policy workflow
+
+Select **Policy links**, save one GitHub file link (`/blob/...`) or raw HTTPS
+URL per line, then press **Validate & refresh**. GitHub file links are converted
+to raw URLs; use a raw URL when the branch name makes the path ambiguous.
+Only public files are supported; credential-bearing URLs are rejected.
+
+Files are downloaded in listed order and joined with newlines into **one**
+program. They are not independent policies or last-link-wins overrides.
+For example, an earlier file can define `let` values used by later files;
+duplicate declarations and other combined-program errors must be resolved.
+Limits are ten links and 256 KiB combined UTF-8 text. Only use trusted files.
+
+All downloads and compilation must succeed before the saved linked policy is
+replaced. An error, empty file, size violation, or failed download leaves the
+previous saved copy intact. Linked mode without a saved validated copy reports
+an error instead of silently using the local policy. Changing draft links alone
+does not change the active saved copy.
+
+Updates are **manual**; chapter refreshes use the saved text without fetching
+links. The status shows the active URLs, validation time, and SHA-256. Local
+rules are preserved when switching modes. Validation checks the language, not
+whether a policy makes sensible selections or can avoid every runtime error.
+The existing Chapter list, Blocked groups, preferred-group tie breaking, and
+label-template behavior still apply; this feature does not move them into syntax.
+
+Unit coverage includes ordered cross-file definitions, URL validation, invalid
+programs, failed downloads, cancellation, UTF-8/size limits, preservation of
+local rules, and selecting the saved linked copy independently of draft URLs.
 
 ### 6.6 Rewrite validation and limits
 
@@ -475,7 +508,7 @@ Site: `mangadot.net`. Uses an explicit `MangaDotUpload` intermediate model built
 from `Chapter.toUpload()` and `Volume.toUpload()` before constructing
 `SChapter`s (no `SChapter.memo` page-count side channel).
 
-- `fetchMangaUpdate` runs `detailsDataDeferred` and `chaptersDeferred`
+- `getMangaUpdate` runs `detailsDataDeferred` and `chaptersDeferred`
   concurrently; when details succeed, `Manga.scoringContext(showTags)` supplies
   typed series constants (`title`, `seriesSlug`, `genres` as `List<String>`,
   `type`, `year`, `originalLanguage`, `status`), falling back to
@@ -492,9 +525,26 @@ from `Chapter.toUpload()` and `Volume.toUpload()` before constructing
   - Toonkotsu compatibility stubs (`slug`, `size`, `width`, `likes`, `sourceRank`, `isAlt`) bind typed `null` or `false` (`preferredSources` binds `emptyList()`) so ported rules with null guards work unchanged.
 - Prefs: `pref_chapter_mode` (chapters/volumes/both),
   `pref_preferred_scanlators` (defaults to `DEFAULT_PREFERRED_SCANLATORS` official publishers),
-  `pref_chapter_rules` (validated on change, clears and recompiles `CompiledRulesCache(CHAPTER_RULE_VARIABLES)`; `dedup:`/`dedupKey:` replaces the old deduplicate switch),
+  `pref_chapter_rules` (validated local policy; `dedup:`/`dedupKey:` replaces the old deduplicate switch),
   `pref_chapter_title_labels` (default `[{labels}]`). Rules have **no default**
   here (empty → engine short-circuits).
+
+MangaDot uses the same **Custom policy / Policy links** controls and
+[manual validated-cache workflow](#linked-policy-workflow) as Toonkotsu.
+`PolicyLinks` and `PolicySettings` live in `lib/chapterpolicy`; each source
+supplies its own defaults and variable help. Existing pasted rules retain the
+same preference key and remain selected by default. MangaDot's default is still
+blank, not Toonkotsu's bundled policy. Preferences and saved linked copies remain
+scoped to each source (including each MangaDot language source), not shared
+between extensions or languages.
+
+The Chapter List Mode dropdown remains a fetching control: Chapters Only,
+Volumes Only (with the existing chapter fallback), or Chapters + Volumes.
+Policy syntax cannot recover entries excluded by that fetching mode or source
+language. Without explicit policy deduplication, all visible uploads remain;
+scores alone do not collapse chapter duplicates. Scanlator Priority remains an
+input and deduplication tie-breaker, and the chapter-title label template remains
+presentation-only. The linked-policy feature changes none of these semantics.
 
 ---
 

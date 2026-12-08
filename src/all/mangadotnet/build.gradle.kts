@@ -107,7 +107,7 @@ tasks.matching { it.name.startsWith("ksp") && it.name.contains("UnitTest") }.con
 
 keiyoushi {
     name = "MangaDot"
-    versionCode = 46
+    versionCode = 47
     contentWarning = ContentWarning.MIXED
     pkgName = "s0mething.mangadotnet"
 

@@ -1,7 +1,5 @@
 package eu.kanade.tachiyomi.extension.en.toonkotsu
 
-import android.text.InputType
-import android.widget.Toast
 import androidx.preference.EditTextPreference
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
@@ -14,6 +12,8 @@ import keiyoushi.lib.chapterpolicy.ChapterAdapter
 import keiyoushi.lib.chapterpolicy.ChapterPolicy
 import keiyoushi.lib.chapterpolicy.ChapterSelection
 import keiyoushi.lib.chapterpolicy.ClusterStickyConfig
+import keiyoushi.lib.chapterpolicy.PolicyLinks
+import keiyoushi.lib.chapterpolicy.PolicySettings
 import keiyoushi.lib.chapterpolicy.deduplicateClusters
 import keiyoushi.lib.chapterpolicy.filterOnePerChapter
 import keiyoushi.lib.chapterpolicy.filterOnePerGroup
@@ -21,7 +21,6 @@ import keiyoushi.lib.chapterpolicy.formatChapterLabels
 import keiyoushi.lib.chapterpolicy.selectPicks
 import keiyoushi.lib.selexpr.CompiledRulesCache
 import keiyoushi.lib.selexpr.Rules
-import keiyoushi.lib.selexpr.SelExprException
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.head
@@ -46,6 +45,8 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import okhttp3.CacheControl
+import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -59,6 +60,31 @@ abstract class Toonkotsu :
     private val preferences by getPreferencesLazy()
 
     private val chapterRulesCache = CompiledRulesCache(CHAPTER_RULE_VARIABLES)
+
+    private val policyClient by lazy { network.client.newBuilder().followSslRedirects(false).build() }
+
+    private val policySettings by lazy {
+        PolicySettings(
+            preferences,
+            chapterRulesCache,
+            defaultRules = DEFAULT_CHAPTER_RULES,
+            localHelp = """
+                Uploads: group, scanlator, slug, source, partial, isAlt, isVolume, size, pages, width, number, volume, ageDays, likes, chapter
+                Series: title, seriesSlug, genres, year, type, originalLanguage, status
+                Preferences: preferredSources, preferredGroups, preferredScanlators, sourceRank, groupRank
+                Bucket facts, series baselines, views and aggregates are also supported.
+
+                The reworked site does not provide source codes, group slugs, size, width, original language or type.
+                Those values and sourceRank are null; preferredSources is empty and partial defaults to false.
+                Alternate-upload group, date and page-count inputs are unavailable. seriesSlug is now the site's new manga ID.
+                Blank local rules disable policy evaluation, not the separate Chapter list / Blocked groups settings.
+            """.trimIndent(),
+        ) { url ->
+            policyClient.get(url, Headers.Builder().build(), Fetch.NONE, cacheControl = CacheControl.FORCE_NETWORK).use {
+                PolicyLinks.readText(it.body.byteStream())
+            }
+        }
+    }
 
     private val englishCovers get() = preferences.getBoolean(PREF_ENGLISH_COVERS, true)
 
@@ -179,7 +205,7 @@ abstract class Toonkotsu :
     ): SMangaUpdate {
         val id = mangaId(manga)
         val memo = if (manga.url != id) buildJsonObject { put("id", id) } else manga.memo
-        val rules = if (fetchChapters) chapterRules() else null
+        val rules = if (fetchChapters) policySettings.rules() else null
         val rsc = if (fetchDetails || rules != null) fetchMangaPage(id) else null
         return SMangaUpdate(
             manga = {
@@ -362,10 +388,6 @@ abstract class Toonkotsu :
         widthPx = { it.pixelWidth },
     )
 
-    private fun chapterRules(): Rules? = preferences.getString(PREF_CHAPTER_RULES, DEFAULT_CHAPTER_RULES)
-        ?.takeIf { it.isNotBlank() }
-        ?.let(chapterRulesCache::getOrCompile)
-
     private fun ruleConstants(
         series: MangaDto?,
         preferredGroups: List<String>,
@@ -442,43 +464,7 @@ abstract class Toonkotsu :
             setDefaultValue(ONE_PER_GROUP)
         }.let(screen::addPreference)
 
-        EditTextPreference(screen.context).apply {
-            key = PREF_CHAPTER_RULES
-            title = "Chapter scoring rules"
-            summary = "The whole chapter policy, one rule per line: `score:`, `unitScore:`, `hide:`, `keep:`, `dedup:`, `dedupKey:`, `dedupUnit:`, `dedupSticky:`, " +
-                "`candidate:`, `label '<Text>':`, `tier(<points>):`, `veto(<points>):`, `<points>:` or `let <name> =` followed by an expression. " +
-                "Supports `when (...) { ... } else { ... }`, views (`series`, `bucket`, `sameNumber`, `sameGroup`, `sameBucketGroup`, `bucketAt`, `window`, `unit`, `slot`) with aggregates (`count`, `any`, `all`, `sum`, `avg`, `median`, `minOf`, `maxOf`, `distinctCount`), `extract`, `extractNum`, `toNum`."
-            dialogTitle = "Chapter scoring rules"
-            dialogMessage = """
-                Available values:
-                Uploads: group, scanlator, slug, source, partial, isAlt, isVolume, size, pages, width, number, volume, ageDays, likes, chapter
-                Series: title, seriesSlug, genres, year, type, originalLanguage, status
-                Series baselines: seriesChapterCount, seriesMedianPages, seriesMedianWidth, seriesMedianMbPerPage, groupChapters
-                Preferences: preferredSources, preferredGroups, preferredScanlators
-                Ranks: sourceRank, groupRank (0-based when matched, null otherwise)
-                Bucket facts: isDecimal, parts, bucketParts, fullExists, fullSameGroup, fullExistsAnyVolume, fullPages, fullSameGroupPages, sameGroupIntegerPages, decimalPagesSum, bucketDecimalPagesSum, isCleanBody, isBucketCleanBody, hasVolumeCollision, sameNumberCount, sameNumberGroups, hasPrevChapter, hasNextChapter
-
-                The reworked site does not provide source codes, group slugs, size, width, original language or type.
-                Those values and sourceRank are null; preferredSources is empty and partial defaults to false.
-                Alternate-upload group, date and page-count inputs are unavailable. seriesSlug is now the site's new manga ID.
-            """.trimIndent()
-            setDefaultValue(DEFAULT_CHAPTER_RULES)
-            setOnBindEditTextListener { editText ->
-                editText.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-                editText.setLines(8)
-            }
-            setOnPreferenceChangeListener { _, newValue ->
-                val source = newValue as? String ?: ""
-                try {
-                    chapterRulesCache.clear()
-                    if (source.isNotBlank()) chapterRulesCache.getOrCompile(source)
-                    true
-                } catch (e: SelExprException) {
-                    Toast.makeText(screen.context, e.message, Toast.LENGTH_LONG).show()
-                    false
-                }
-            }
-        }.let(screen::addPreference)
+        policySettings.addTo(screen)
 
         EditTextPreference(screen.context).apply {
             key = PREF_TITLE_LABELS
@@ -543,7 +529,6 @@ abstract class Toonkotsu :
         private const val PREF_BLOCKED_TAGS = "pref_excluded_tags"
         private const val PREF_CHAPTER_LIST = "pref_chapter_list"
         private const val PREF_PREFERRED_GROUPS = "pref_preferred_groups"
-        private const val PREF_CHAPTER_RULES = "pref_chapter_rules"
         private const val PREF_TITLE_LABELS = "pref_chapter_title_labels"
         private const val DEFAULT_TITLE_LABELS = "[{labels}]"
         private const val PREF_HIDDEN_GROUPS = "pref_hidden_groups"

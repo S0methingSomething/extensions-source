@@ -1,9 +1,7 @@
 package eu.kanade.tachiyomi.extension.all.mangadotnet
 
 import android.content.SharedPreferences
-import android.text.InputType
 import android.webkit.CookieManager
-import android.widget.Toast
 import androidx.preference.EditTextPreference
 import androidx.preference.ListPreference
 import androidx.preference.MultiSelectListPreference
@@ -13,9 +11,9 @@ import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
 import keiyoushi.annotation.Source
+import keiyoushi.lib.chapterpolicy.PolicyLinks
+import keiyoushi.lib.chapterpolicy.PolicySettings
 import keiyoushi.lib.selexpr.CompiledRulesCache
-import keiyoushi.lib.selexpr.Rules
-import keiyoushi.lib.selexpr.SelExprException
 import keiyoushi.network.DEFAULT_CACHE_CONTROL
 import keiyoushi.network.Fetch
 import keiyoushi.network.fetch
@@ -46,6 +44,7 @@ import okhttp3.CacheControl
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.FormBody
+import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
@@ -111,6 +110,32 @@ abstract class MangaDot :
     }
 
     private val chapterRulesCache = CompiledRulesCache(CHAPTER_RULE_VARIABLES)
+
+    private val policyClient by lazy { network.client.newBuilder().followSslRedirects(false).build() }
+
+    private val policySettings by lazy {
+        PolicySettings(
+            preferences,
+            chapterRulesCache,
+            defaultRules = "",
+            localHelp = """
+                Chapters: scanlator (alias: group), chapter, number, volume, ageDays, title, source, pages, partial, isVolume
+                Series: genres, status, type, year, originalLanguage, seriesSlug
+                Preferences: preferredScanlators, preferredGroups (same list), groupRank, preferredSources, sourceRank
+                Bucket facts, series baselines, views and aggregates are also supported.
+
+                Group slugs, size, width, likes and sourceRank are unavailable (null).
+                partial and isAlt are false; preferredSources is empty. Source codes and isVolume are available.
+                Volume page counts are unavailable. Blank local rules leave all fetched uploads visible.
+                Chapter List Mode still controls which chapters/volumes are fetched.
+                Scanlator Priority breaks ties during policy deduplication; labels use Chapter title labels.
+            """.trimIndent(),
+        ) { url ->
+            policyClient.get(url, Headers.Builder().build(), Fetch.NONE, cacheControl = CacheControl.FORCE_NETWORK).use {
+                PolicyLinks.readText(it.body.byteStream())
+            }
+        }
+    }
 
     private val allOrigins = setOf("JP", "KR", "CN", "EN", "ONESHOT")
 
@@ -579,7 +604,7 @@ abstract class MangaDot :
 
         selectFinalChaptersAsync(
             uploads = allUploads,
-            rules = chapterRules(),
+            rules = policySettings.rules(),
             title = seriesContext["title"] as? String ?: manga.title,
             preferredScanlators = commaList(PREFERRED_SCANLATORS, DEFAULT_PREFERRED_SCANLATORS),
             labelTemplate = preferences.getString(CHAPTER_TITLE_LABELS, CHAPTER_TITLE_LABELS_DEFAULT).orEmpty(),
@@ -598,10 +623,6 @@ abstract class MangaDot :
                 .asReversed()
         }
     }
-
-    private fun chapterRules(): Rules? = preferences.getString(CHAPTER_RULES, null)
-        ?.takeIf { it.isNotBlank() }
-        ?.let(chapterRulesCache::getOrCompile)
 
     private fun commaList(key: String, default: String) = preferences.getString(key, default).orEmpty().split(',').map(String::trim).filter(String::isNotEmpty)
 
@@ -776,40 +797,7 @@ abstract class MangaDot :
         }
         screen.addPreference(priorityPref)
 
-        val rulesPref = EditTextPreference(screen.context).apply {
-            key = CHAPTER_RULES
-            title = "Chapter scoring rules"
-            summary = "The whole chapter policy, one rule per line: `score:`, `unitScore:`, `hide:`, `keep:`, `dedup:`, `dedupKey:`, `dedupUnit:`, `dedupSticky:`, " +
-                "`candidate:`, `label '<Text>':`, `tier(<points>):`, `veto(<points>):`, `<points>:` or `let <name> =` followed by an expression. " +
-                "Supports `when (...) { ... } else { ... }`, views (`series`, `bucket`, `sameNumber`, `sameGroup`, `sameBucketGroup`, `bucketAt`, `window`, `unit`, `slot`) with aggregates (`count`, `any`, `all`, `sum`, `avg`, `median`, `minOf`, `maxOf`, `distinctCount`), `extract`, `extractNum`, `toNum`."
-            dialogTitle = "Chapter scoring rules"
-            dialogMessage = """
-                Available values:
-                Chapters: scanlator (alias: group), chapter, number, volume, ageDays, title, source, pages, partial, isVolume
-                Series: genres, status, type, year, originalLanguage, seriesSlug
-                Series baselines: seriesChapterCount, seriesMedianPages, seriesMedianWidth, seriesMedianMbPerPage, groupChapters
-                Preferences: preferredScanlators, preferredGroups (same list), groupRank, preferredSources, sourceRank
-                Ported-rule stubs (null/neutral): slug, isAlt, size, width, likes
-                Bucket facts: isDecimal, parts, bucketParts, fullExists, fullSameGroup, fullExistsAnyVolume, fullPages, fullSameGroupPages, sameGroupIntegerPages, decimalPagesSum, bucketDecimalPagesSum, isCleanBody, isBucketCleanBody, hasVolumeCollision, sameNumberCount, sameNumberGroups, hasPrevChapter, hasNextChapter
-            """.trimIndent()
-            setDefaultValue("")
-            setOnBindEditTextListener { editText ->
-                editText.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-                editText.setLines(8)
-            }
-            setOnPreferenceChangeListener { _, newValue ->
-                val source = newValue as? String ?: ""
-                try {
-                    chapterRulesCache.clear()
-                    if (source.isNotBlank()) chapterRulesCache.getOrCompile(source)
-                    true
-                } catch (e: SelExprException) {
-                    Toast.makeText(screen.context, e.message, Toast.LENGTH_LONG).show()
-                    false
-                }
-            }
-        }
-        screen.addPreference(rulesPref)
+        policySettings.addTo(screen)
 
         val labelsPref = EditTextPreference(screen.context).apply {
             key = CHAPTER_TITLE_LABELS
@@ -994,7 +982,6 @@ private const val EXCLUDE_GENRE_ADULT_PREF = "pref_exclude_genre_adult"
 private const val BROWSE_TYPE_PREF = "pref_browse_type"
 private const val BROWSE_STATUS_PREF = "pref_browse_status"
 private const val PREFERRED_SCANLATORS = "pref_preferred_scanlators"
-private const val CHAPTER_RULES = "pref_chapter_rules"
 private const val CHAPTER_TITLE_LABELS = "pref_chapter_title_labels"
 private const val CHAPTER_TITLE_LABELS_DEFAULT = "[{labels}]"
 private const val EXCLUDE_DEMOGRAPHIC_PREF = "pref_exclude_demographic"

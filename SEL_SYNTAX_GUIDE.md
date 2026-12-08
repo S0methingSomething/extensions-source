@@ -21,6 +21,15 @@ are ignored; `//` line comments and `/* ... */` block comments are stripped
 first, strings protected, newlines preserved so line numbers in errors stay
 correct (errors point at the **statement's first line**).
 
+Toonkotsu and MangaDot can load this program from **Custom policy** text or **Policy links**
+(one GitHub file/raw HTTPS URL per line). Linked files are concatenated in order
+and compiled together before replacing the saved copy; refreshes are manual.
+See [linked policy setup](CHAPTER_POLICY_SPEC.md#65-preferences-keys) for limits,
+failure behavior, and the chapter-list settings that still apply outside syntax.
+MangaDot keeps its blank default; Toonkotsu keeps its bundled default. The same
+linked program can be used in both, but source-specific input availability and
+selection settings still differ.
+
 ### 1. Line kinds
 
 ```
