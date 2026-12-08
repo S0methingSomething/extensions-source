@@ -13,9 +13,14 @@ live in this repository. See [Publishing](PUBLISHING.md) for workflow setup.
 ## Usage
 **If you are new to repository/extensions, please read the [Keiyoushi Getting Started guide](https://keiyoushi.github.io/docs/guides/getting-started#adding-the-extension-repo) first.**
 
-* Browse the [extension list](https://s0methingsomething.github.io/extensions-source/).
-* Add this repository URL: https://raw.githubusercontent.com/S0methingSomething/extensions-source/repo/index.pb
-* Fork packages are separate installs from upstream; source IDs are preserved.
+* Visit the [extension website and download list](https://s0methingsomething.github.io/extensions-source/) to browse or manually download the extensions.
+* To add this repository to your reader, copy and paste the following URL:
+
+  ```text
+  https://raw.githubusercontent.com/S0methingSomething/extensions-source/repo/index.pb
+  ```
+
+Fork packages are separate installs from upstream; source IDs are preserved.
 
 ## Requests
 
