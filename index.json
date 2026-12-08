@@ -5,7 +5,7 @@
   "contact": {
     "website": "https://github.com/S0methingSomething/extensions-source"
   },
-  "iconUrl": "https://raw.githubusercontent.com/S0methingSomething/extensions-source/49fffdc705513aa966b83d29ebd348dd8d722604/core/src/main/res/mipmap-xhdpi/ic_launcher.png",
+  "iconUrl": "https://raw.githubusercontent.com/S0methingSomething/extensions-source/2f6820da984f3ff2d61e28010831f782268990d6/core/src/main/res/mipmap-xhdpi/ic_launcher.png",
   "extensionList": {
     "extensions": [
       {
@@ -13,7 +13,7 @@
         "packageName": "eu.kanade.tachiyomi.extension.s0mething.mangadotnet",
         "resources": {
           "apkUrl": "https://github.com/S0methingSomething/extensions-source/releases/download/49fffdc/tachiyomi-s0mething.mangadotnet-v1.6.46.apk",
-          "iconUrl": "https://raw.githubusercontent.com/S0methingSomething/extensions-source/49fffdc705513aa966b83d29ebd348dd8d722604/src/all/mangadotnet/res/mipmap-xhdpi/ic_launcher.png",
+          "iconUrl": "https://raw.githubusercontent.com/S0methingSomething/extensions-source/2f6820da984f3ff2d61e28010831f782268990d6/src/all/mangadotnet/res/mipmap-xhdpi/ic_launcher.png",
           "jarUrl": "https://github.com/S0methingSomething/extensions-source/releases/download/49fffdc/tachiyomi-s0mething.mangadotnet-v1.6.46.jar"
         },
         "extensionLib": "1.6",
@@ -1107,13 +1107,13 @@
         "name": "Toonkotsu",
         "packageName": "eu.kanade.tachiyomi.extension.s0mething.toonkotsu",
         "resources": {
-          "apkUrl": "https://github.com/S0methingSomething/extensions-source/releases/download/49fffdc/tachiyomi-s0mething.toonkotsu-v1.6.24.apk",
-          "iconUrl": "https://raw.githubusercontent.com/S0methingSomething/extensions-source/49fffdc705513aa966b83d29ebd348dd8d722604/src/en/toonkotsu/res/mipmap-xhdpi/ic_launcher.png",
-          "jarUrl": "https://github.com/S0methingSomething/extensions-source/releases/download/49fffdc/tachiyomi-s0mething.toonkotsu-v1.6.24.jar"
+          "apkUrl": "https://github.com/S0methingSomething/extensions-source/releases/download/2f6820d/tachiyomi-s0mething.toonkotsu-v1.6.25.apk",
+          "iconUrl": "https://raw.githubusercontent.com/S0methingSomething/extensions-source/2f6820da984f3ff2d61e28010831f782268990d6/src/en/toonkotsu/res/mipmap-xhdpi/ic_launcher.png",
+          "jarUrl": "https://github.com/S0methingSomething/extensions-source/releases/download/2f6820d/tachiyomi-s0mething.toonkotsu-v1.6.25.jar"
         },
         "extensionLib": "1.6",
-        "versionCode": "106024",
-        "versionName": "1.6.24",
+        "versionCode": "106025",
+        "versionName": "1.6.25",
         "contentWarning": "CONTENT_WARNING_MIXED",
         "sources": [
           {
