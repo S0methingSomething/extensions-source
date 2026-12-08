@@ -342,34 +342,67 @@ Extension renders `"$baseName $suffix"` when the suffix is non-empty.
 
 ## 6. Toonkotsu integration
 
-Site: `toonkotsu.com` (private JSON API `/cdn/v1/...`). Source extends
+Site: `toonkotsu.com` (reworked site, extension version **1.6.25**). Catalogue
+and details use Next.js RSC; chapter lists use `/api/chapters/<manga-id>` and
+likes use `/api/chapter-likes/<manga-id>`. Source extends
 `KeiSource` + `ConfigurableSource`. Module deps: `lib:chapterpolicy` then
-`lib:selexpr`.
+`lib:selexpr`, plus `lib:imagedecoder` for sliced reader images.
 
 ### 6.1 Data model (DTOs)
 
-- `SeriesResponse.chapters: List<ChapterListDto>`; each `withAlts()` flattens
-  the group's uploads plus its `alts` into `ChapterDto`s (alts get
-  `parentId = original id` → `isAlt`).
-- `ChapterDto` exposes: `id`, `n` (site chapter number), `numericVolume`,
-  `groupName`/`groupSlug`, `chapterLabel`, `sourceCode`, `pageCount`,
-  `pixelWidth`, `uploadedAt` (`at`, nullable), `mb`, `partial`, plus
-  `row(byVolume, byGroup)` (row key) and `isCopyOf(other)` (same group,
-  partial, pages, w/f and size within 1.6×).
-- `series.scoringContext(showSpoilerTags)` = `{title, seriesSlug, genres, type, year, status, originalLanguage}` (+spoiler tags filter) — baked into rules via `specialize`.
+- `ChaptersDto` contains `chapters: List<ChapterDto>` and `numbersReset`.
+  Chapter IDs and numbers are strings; dates are ISO timestamps. Volume and
+  title can be null; `groups` and alternate IDs (`also`) can be absent.
+- `ChapterDto.policyUploads()` converts API entries to `ChapterUpload`
+  policy inputs. Alternate uploads get `parentId` → `isAlt`.
+  Row keys preserve non-numeric chapter numbers and separate volumes when
+  numbering resets.
+- Primary uploads provide group names, page count, date, chapter number,
+  volume and label. Group names are joined with `" · "`; preferred-group
+  matching uses case-insensitive substrings.
+- `MangaDto.scoringContext()` supplies `title`, `seriesSlug` (now the new,
+  opaque manga ID), `genres`, `year`, and `status`; `type` and
+  `originalLanguage` are null. These constants are baked into rules with
+  `specialize`.
 
-### 6.2 Per-update flow (`fetchMangaUpdate` → `chapterList`)
+#### Metadata removed by the site rework
 
-1. `hid = url path segment 1` (5-char site id).
+| Input | Current behavior |
+|---|---|
+| `source`, `sourceRank` | null; `preferredSources` is an empty list |
+| `slug` | null (group names still work) |
+| `size`, `width` | null; size/BPP/width comparisons cannot use measured image facts |
+| `partial` | defaults to false; this is **not** proof that an upload is complete |
+| `type`, `originalLanguage` | null |
+| Alternate-upload `group`, `scanlator`, `ageDays`, `pages` | unknown during policy selection; only the alternate ID is supplied |
+
+Alternate uploads remain readable: the reader page supplies their page count
+when opened, but that does not populate their chapter-selection inputs.
+Their displayed scanlator is the placeholder `"Another upload"`, not a known
+group. Size-based duplicate-copy filtering is no longer available.
+
+Existing saved rules are not rewritten automatically. Null-guard unavailable
+inputs, replace source/slug checks with group-name checks where appropriate,
+and update comparisons against old `seriesSlug` values to the new manga IDs
+(or use title checks). This also affects the shipped default rules'
+old-slug-specific Jujutsu Kaisen exceptions. Scores, labels, policy
+deduplication and group preferences still work with the available metadata.
+
+### 6.2 Per-update flow (`getMangaUpdate` → `chapterList`)
+
+1. Resolve the new manga ID; legacy `/title/<old-id>` entries use the site's
+   redirect and cache the resolved ID in manga memo without changing the saved URL.
 2. Read prefs; compile rules via `CompiledRulesCache(CHAPTER_RULE_VARIABLES)`,
-   then `specialize(scoringContext + preferredSources + preferredGroups)`.
-3. `allUploads = chapters.flatMap { it.withAlts() }`;
-   `byVolume` = true when ≥3 chapter numbers span >1 volume.
+   then `specialize(scoringContext + preferredSources + preferredGroups + preferredScanlators)`.
+   Fetch the manga RSC once for details and/or rule context.
+3. Fetch chapters, remove blocked groups, reverse the site's ascending list,
+   and convert with `policyUploads()`. Only `"all"` mode includes alternate
+   IDs; other modes use primary uploads. `byVolume = data.numbersReset`.
 4. `policy = ChapterPolicy(CHAPTER_RULE_VARIABLES, chapterAdapter(sourceRank, groupRank))`.
 5. Likes: `forceLikes = rules == null && mode == ONE_PER_CHAPTER`;
-   if `policy.usesLikes(rules) || forceLikes` → `fetchLikes(seriesId)` =
-   `GET $baseUrl/api/manga/chapter-likes?seriesId=` → `Map<chapterId, count>`;
-   pass as `fetchLikes = likes?.let { { it } }`.
+   rules needing likes or `forceLikes` trigger
+   `GET $baseUrl/api/chapter-likes/<manga-id>` → `{"likes": {chapterId: count}}`.
+   An unsuccessful response supplies an empty map.
 6. `report = policy.evaluateAsync(eligibleUploads, rules, nowMs, fetchLikes, forceLikes)`.
 7. `picks = selectPicks(report.visible, scores, partial, isAlt, rowKey = row(byVolume), sourceRank)`.
 8. If `report.dedupKeys != null` (policy declares `dedup:` or `dedupKey:`):
@@ -382,12 +415,11 @@ Site: `toonkotsu.com` (private JSON API `/cdn/v1/...`). Source extends
    - `"group"` → `filterOnePerGroup(visible, picks, row(byVolume, byGroup=false), partial)`
    - `"chapter"` → `filterOnePerChapter(visible, picks, row, winnerComparator)`
      where winner = score desc → partial asc → preferred-group rank → likes desc
-   - `"all"` → `filterCopies(visible, picks, row, sizeMb, isCopyOf)`
-10. Map kept+dropped chapters to `SChapter` via
-    `toSChapter(mangaUrl, withSourceCode = upload !in picks, nameFormat, labelSuffix)`:
-    ALL chapters are returned; non-picks get their source code appended to the
-    scanlator field (`"Group (src)"`) instead of being dropped, so the app's own
-    filters can still see them; `labelSuffix` from `formatChapterLabels`.
+   - `"all"` → all policy-visible uploads (no size-based copy filtering)
+10. Map selected uploads to `SChapter` and append `labelSuffix` from
+    `formatChapterLabels`. URLs store chapter IDs; reader URLs are
+    `/read/<chapter-id>`. Primary chapters carry page counts in memo; alternate
+    page counts are fetched from reader RSC. Old chapter URLs require a list refresh.
 
 ### 6.3 Adapter binding (per item)
 
@@ -401,13 +433,13 @@ Full variable map `CHAPTER_RULE_VARIABLES` (`STANDARD_CHAPTER_RULE_VARIABLES`,
 
 ### 6.4 Default rules
 
-`DefaultChapterRules.kt` ships a ~110-line program: width/BPP quality priors
-(CPT+PROMETHEE width function, Cauchy BPP saturation, Choquet aggregations),
+`DefaultChapterRules.kt` ships width/BPP quality priors,
 provenance tiers (official platforms → verified rippers → scanlation elites →
-MTL slop), log-residual anomaly vetoes, Bayesian likes score
+MTL slop), a saturating likes score
 (`(8*likes)/(likes+15)` shaped), tier ladder with `POLICY_TIER_GAP = 100`, and
 split-upload hiding via bucket facts. Final score subtracts `1_000_000` when
-`partial`.
+`partial`. Width/size facts are now null and partial flags are unavailable,
+so those branches use their fallback behavior rather than measured facts.
 
 ### 6.5 Preferences (keys)
 
@@ -416,14 +448,24 @@ split-upload hiding via bucket facts. Final score subtracts `1_000_000` when
 | `pref_chapter_list` | mode: `group` / `chapter` / `all` (default `group`) |
 | `pref_chapter_rules` | rule source (validated on change; Toast on compile error) |
 | `pref_chapter_title_labels` | label template, default `[{labels}]` |
-| `pref_preferred_sources` / `pref_preferred_groups` | comma lists feeding `sourceRank`/`groupRank` + specialize constants (groups default `"Official"`) |
-| `pref_chapter_names` | `label` / `volume` / `volume_number` |
-| `show_hentai`, `pref_spoiler_tags`, `pref_original_languages`, `pref_excluded_tags`, `pref_english_covers` | browsing prefs |
+| `pref_preferred_groups` | comma list feeding `groupRank`, `preferredGroups`, and `preferredScanlators` (default `"Official"`) |
+| `pref_hidden_groups` | blocked group-name substrings; removes primary rows and associated alternates |
+| `show_hentai`, `pref_spoiler_tags`, `pref_excluded_tags`, `pref_english_covers` | browsing prefs |
 
-Settings screen order: **Chapter policy** block (1–6 above) first, then
-**Browsing**. The old "hidden groups and sources" pref was removed — express
-it as `hide:` rules. There is also a legacy one-time migration from
-`pref_deduplicate_chapters` (bool) to `pref_chapter_list`.
+Settings screen order: **Chapter policy** first, then **Browsing**.
+Preferred sources, chapter-name formats, and original-language preferences
+were removed by the rewrite; English covers default to enabled.
+
+### 6.6 Rewrite validation and limits
+
+Local checks passed: 61 Toonkotsu unit tests, release lint, Detekt and release
+assembly. Live checks on 2026-12-08 confirmed catalogue/details, a 372-chapter
+Blue Lock response, the likes map, and reader RSC with a 12-page chapter.
+The first image endpoint returned AVIF. The user subsequently tested the
+release-signed 1.6.25 APK and confirmed that images load and chapter policy
+works. Some direct requests hit Cloudflare; these checks do not guarantee
+every client passes it. SVG stitching specifically and redirects from a known
+legacy opaque ID remain unverified.
 
 ---
 

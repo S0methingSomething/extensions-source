@@ -323,29 +323,39 @@ declared below — otherwise compile fails with
 
 | Variable | Toonkotsu | MangaDot (mangadotnet) |
 | --- | --- | --- |
-| `group` / `scanlator` | `group` (upload group) | `group` and `scanlator` both bind the `" & "`-joined co-uploader string (`hasGroup` splits on `&`; UI display uses `" • "`) |
+| `group` / `scanlator` | `" · "`-joined primary-upload group names; null for alternates | `group` and `scanlator` both bind the `" & "`-joined co-uploader string (`hasGroup` splits on `&`; UI display uses `" • "`) |
 | `chapter` | chapter label text | formatted chapter/volume name (`displayName`) |
-| `slug` | group slug | **always null** |
+| `slug` | **always null** | **always null** |
 | `number`, `ageDays`, `title` | yes | yes (`number` is `null` on volumes) |
-| `source` | per-upload source code | per-upload `source` string from the API |
+| `source` | **always null** | per-upload `source` string from the API |
 | `volume` | upload volume number | upload volume number (also drives per-volume bucketing) |
-| `pages` | upload page count | API `pageCount` on chapters (`null` on volumes) |
-| `partial` | real flag | **always false** |
+| `pages` | primary-upload page count; null for alternates during selection | API `pageCount` on chapters (`null` on volumes) |
+| `partial` | **always false** (site no longer supplies the flag) | **always false** |
 | `isAlt` | alt-upload flag | **always false** (no alt system) |
 | `isVolume` | **always false** | `true` for API volume entries, `false` for chapters |
-| `size`, `width` | upload size (MB) / width (px) | **always null** (API does not provide them) |
+| `size`, `width` | **always null** | **always null** (API does not provide them) |
 | `likes` | like count (fetched when referenced) | **always null** (no likes API) |
 | `groupRank` | rank of the group in *Preferred groups* | 0-based rank in *Preferred scanlators* (exact case-insensitive match against each group or full display string) |
-| `sourceRank`, `preferredSources` | yes | **always null** / **empty list** |
+| `sourceRank`, `preferredSources` | **always null** / **empty list** | **always null** / **empty list** |
 | `preferredGroups` | *Preferred groups* list | **same list as `preferredScanlators`** |
-| `preferredScanlators` | n/a | *Preferred scanlators* list (defaults to official publishers) |
+| `preferredScanlators` | same list as `preferredGroups` | *Preferred scanlators* list (defaults to official publishers) |
 | `genres`, `status` | series scoring constants | typed `List<String>` (`genres` + sorted tags) and `"ongoing"`/`"completed"`/`"hiatus"`/`"cancelled"` (or `null`) |
-| `type`, `year`, `originalLanguage`, `seriesSlug` | series scoring constants | from series metadata (`"Manga"`/`"Manhwa"`/`"Manhua"`/`"OEL"`/`"One Shot"`, `year`, `"ja"`/`"ko"`/`"zh"`/`"en"`, slug; `null` when absent) |
+| `type`, `year`, `originalLanguage`, `seriesSlug` | `type`/`originalLanguage` null; year when available; `seriesSlug` is the new opaque manga ID | from series metadata (`"Manga"`/`"Manhwa"`/`"Manhua"`/`"OEL"`/`"One Shot"`, `year`, `"ja"`/`"ko"`/`"zh"`/`"en"`, slug; `null` when absent) |
 | Bucket facts (`isDecimal`, `parts`, `bucketParts`, `fullExists`, `fullSameGroup`, `fullExistsAnyVolume`, `fullPages`, `fullSameGroupPages`, `sameGroupIntegerPages`, `decimalPagesSum`, `bucketDecimalPagesSum`, `isCleanBody`, `isBucketCleanBody`, `hasVolumeCollision`, `sameNumberCount`, `sameNumberGroups`, `hasPrevChapter`, `hasNextChapter`) | yes | yes (collision-aware volume scoping + per-group bucketing) |
-| Series baselines (`seriesChapterCount`, `seriesMedianPages`, `seriesMedianWidth`, `seriesMedianMbPerPage`, `groupChapters`) | yes (`seriesMedianWidth`/`seriesMedianMbPerPage` populated when `width`/`size` exist) | `seriesChapterCount`, `seriesMedianPages`, `groupChapters` populated (`seriesMedianWidth`, `seriesMedianMbPerPage` `null`) |
+| Series baselines (`seriesChapterCount`, `seriesMedianPages`, `seriesMedianWidth`, `seriesMedianMbPerPage`, `groupChapters`) | available facts only; `seriesMedianWidth`/`seriesMedianMbPerPage` null | `seriesChapterCount`, `seriesMedianPages`, `groupChapters` populated (`seriesMedianWidth`, `seriesMedianMbPerPage` `null`) |
 
 **Porting notes:**
 
+- **Toonkotsu 1.6.25 site rewrite:** saved rules are not automatically migrated.
+  Null-guard `source`, `slug`, `size`, `width`, `type`, `originalLanguage`,
+  and `sourceRank`. Prefer group-name checks where possible; `partial == false`
+  no longer proves an upload is complete. Replace old `seriesSlug` comparisons
+  with the new manga IDs or title checks (including old-slug-specific default
+  exceptions). Alternate IDs are included only in All versions mode; their
+  group, date/`ageDays`, and page count are unknown during selection, even
+  though they can still be opened. Size-based copy filtering was removed.
+  See [Toonkotsu integration](CHAPTER_POLICY_SPEC.md#6-toonkotsu-integration)
+  for the updated flow and validation limits.
 - Every MangaDot-side stub (`slug`, `size`, `width`, `likes`, `sourceRank`,
   `partial`, `isAlt`, …) binds a typed `null`, `false`, or `emptyList()`.
   Rules must **null-guard** them (`size != null and size > 0`, `likes ?? 0`) —
