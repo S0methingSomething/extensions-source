@@ -666,7 +666,8 @@ abstract class MangaDot :
         val referer = page.url.substringBeforeLast("#")
         return Request.Builder()
             .url(page.imageUrl!!)
-            .headers(headers.newBuilder().set("Referer", referer).build())
+            .headers(headers)
+            .fetch(Fetch.IMAGE.from(referer))
             .cacheControl(DEFAULT_CACHE_CONTROL)
             .build()
     }
