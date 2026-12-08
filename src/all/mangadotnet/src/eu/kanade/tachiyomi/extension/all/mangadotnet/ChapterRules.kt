@@ -1,7 +1,5 @@
 package eu.kanade.tachiyomi.extension.all.mangadotnet
 
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
 import keiyoushi.lib.chapterpolicy.ChapterAdapter
 import keiyoushi.lib.chapterpolicy.ChapterPolicy
 import keiyoushi.lib.chapterpolicy.ChapterSelection
@@ -12,6 +10,8 @@ import keiyoushi.lib.chapterpolicy.deduplicateClusters
 import keiyoushi.lib.chapterpolicy.formatChapterLabels
 import keiyoushi.lib.selexpr.Rules
 import keiyoushi.lib.selexpr.VariableType
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
 import keiyoushi.utils.toJsonString
 import kotlin.time.Clock
 import kotlin.time.Instant
@@ -56,13 +56,13 @@ class MangaDotUpload(
 
     fun toSChapter(
         labelSuffix: String = "",
-        chapterFactory: () -> SChapter = SChapter::create,
+        chapterFactory: () -> SChapter = { SChapter("", "") },
     ): SChapter = chapterFactory().apply {
         url = ChapterUrl(id, source, isVolume).toJsonString()
         name = if (labelSuffix.isEmpty()) displayName else "$displayName $labelSuffix"
-        chapter_number = if (isVolume) 0f else number ?: 0f
+        chapterNumber = if (isVolume) 0f else number ?: 0f
         scanlator = scanlatorDisplay
-        date_upload = uploadedAtMillis
+        dateUpload = uploadedAtMillis
     }
 }
 
@@ -77,10 +77,10 @@ internal fun seriesScoringContext(manga: SManga): Map<String, Any?> {
         else -> null
     }
     val status = when (manga.status) {
-        SManga.ONGOING -> "ongoing"
-        SManga.COMPLETED -> "completed"
-        SManga.ON_HIATUS -> "hiatus"
-        SManga.CANCELLED -> "cancelled"
+        SManga.Status.ONGOING -> "ongoing"
+        SManga.Status.COMPLETED -> "completed"
+        SManga.Status.ON_HIATUS -> "hiatus"
+        SManga.Status.CANCELLED -> "cancelled"
         else -> null
     }
     return mapOf(
@@ -104,7 +104,7 @@ internal fun selectFinalChapters(
     labelTemplate: String = "",
     now: Instant = Clock.System.now(),
     seriesConstants: Map<String, Any?> = emptyMap(),
-    chapterFactory: () -> SChapter = SChapter::create,
+    chapterFactory: () -> SChapter = { SChapter("", "") },
 ): List<SChapter> {
     if (uploads.isEmpty()) return emptyList()
     val groupRank: (MangaDotUpload) -> Int? = { upload ->
@@ -127,7 +127,7 @@ internal suspend fun selectFinalChaptersAsync(
     labelTemplate: String = "",
     now: Instant = Clock.System.now(),
     seriesConstants: Map<String, Any?> = emptyMap(),
-    chapterFactory: () -> SChapter = SChapter::create,
+    chapterFactory: () -> SChapter = { SChapter("", "") },
 ): List<SChapter> {
     if (uploads.isEmpty()) return emptyList()
     val groupRank: (MangaDotUpload) -> Int? = { upload ->

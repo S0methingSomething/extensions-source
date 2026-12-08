@@ -97,7 +97,7 @@ dependencies {
     testImplementation(libs.bundles.common)
     testImplementation(libs.junit)
     testImplementation(libs.coroutines.test)
-    testImplementation(libs.tachiyomi.lib.v16)
+    testImplementation(project(":stub"))
 }
 
 // Unit tests do not need extension metadata generated from the main @Source class.
@@ -107,9 +107,8 @@ tasks.matching { it.name.startsWith("ksp") && it.name.contains("UnitTest") }.con
 
 keiyoushi {
     name = "MangaDot"
-    versionCode = 45
+    versionCode = 46
     contentWarning = ContentWarning.MIXED
-    libVersion = "1.6"
     pkgName = "en.mangadotnet"
 
     val oldIds = listOf(

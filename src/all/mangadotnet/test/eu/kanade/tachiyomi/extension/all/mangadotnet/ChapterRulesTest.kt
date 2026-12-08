@@ -1,16 +1,14 @@
 package eu.kanade.tachiyomi.extension.all.mangadotnet
 
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.UpdateStrategy
 import keiyoushi.lib.chapterpolicy.formatChapterLabels
 import keiyoushi.lib.selexpr.Rules
 import keiyoushi.lib.selexpr.SelExpr
 import keiyoushi.lib.selexpr.SelExprException
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
 import keiyoushi.utils.parseAs
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -49,29 +47,6 @@ class ChapterRulesTest {
         Locale.setDefault(defaultLocale)
     }
 
-    private class TestManga : SManga {
-        override var url: String = ""
-        override var title: String = ""
-        override var artist: String? = null
-        override var author: String? = null
-        override var description: String? = null
-        override var genre: String? = null
-        override var status: Int = SManga.UNKNOWN
-        override var thumbnail_url: String? = null
-        override var initialized: Boolean = false
-        override var update_strategy: UpdateStrategy = UpdateStrategy.ALWAYS_UPDATE
-        override var memo: JsonObject = JsonObject(emptyMap())
-    }
-
-    private class TestChapter : SChapter {
-        override var url: String = ""
-        override var name: String = ""
-        override var date_upload: Long = 0L
-        override var chapter_number: Float = 0f
-        override var scanlator: String? = null
-        override var memo: JsonObject = JsonObject(emptyMap())
-    }
-
     private fun selectChapters(
         uploads: List<MangaDotUpload>,
         rules: Rules?,
@@ -88,7 +63,6 @@ class ChapterRulesTest {
         labelTemplate = labelTemplate,
         now = now,
         seriesConstants = seriesConstants,
-        chapterFactory = ::TestChapter,
     )
 
     private fun upload(
@@ -209,11 +183,11 @@ class ChapterRulesTest {
 
     @Test
     fun `null or empty genres from browse SManga never throw SelExprException`() {
-        val browseManga = TestManga().apply {
+        val browseManga = SManga("", "").apply {
             url = "42"
             title = "Fresh Browse Entry"
             genre = null
-            status = SManga.UNKNOWN
+            status = SManga.Status.UNKNOWN
         }
         val upload = upload(1f, "Official", "official")
         val rules = SelExpr.compile(
@@ -592,7 +566,6 @@ class ChapterRulesTest {
             rules = rules,
             title = "Series",
             preferredScanlators = emptyList(),
-            chapterFactory = ::TestChapter,
         )
 
         assertEquals(syncResult.map { it.url }, asyncResult.map { it.url })
@@ -601,10 +574,10 @@ class ChapterRulesTest {
         // ch0p5Sniper is hidden; ch0p5Bulk survives.
         assertEquals(3, asyncResult.size)
         assertEquals("Official", asyncResult[0].scanlator)
-        assertEquals(0f, asyncResult[0].chapter_number, 0f)
+        assertEquals(0f, asyncResult[0].chapterNumber, 0f)
         assertEquals("Bulk", asyncResult[1].scanlator)
         assertEquals("Bulk", asyncResult[2].scanlator)
-        assertEquals(0.5f, asyncResult[2].chapter_number, 0f)
+        assertEquals(0.5f, asyncResult[2].chapterNumber, 0f)
     }
 
     @Test
@@ -638,7 +611,6 @@ class ChapterRulesTest {
             rules = rules,
             title = "Series",
             preferredScanlators = emptyList(),
-            chapterFactory = ::TestChapter,
         )
 
         val ids = result.map { it.url.parseAs<ChapterUrl>().id }
@@ -677,7 +649,6 @@ class ChapterRulesTest {
             rules = rules,
             title = "Series",
             preferredScanlators = emptyList(),
-            chapterFactory = ::TestChapter,
         )
 
         val ids = result.map { it.url.parseAs<ChapterUrl>().id }
